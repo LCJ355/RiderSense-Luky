@@ -1,0 +1,9 @@
+# Binarios: no normalizar saltos de línea ni intentar merge/diff de texto
+*.pdf binary
+*.apk binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.jks binary
+*.keystore binary
