@@ -1,0 +1,20 @@
+# Gradle / build
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+captures/
+
+# Native
+.externalNativeBuild/
+.cxx/
+
+# Signing secrets (the release keystore stays local)
+keystore/
+*.jks
+*.keystore
