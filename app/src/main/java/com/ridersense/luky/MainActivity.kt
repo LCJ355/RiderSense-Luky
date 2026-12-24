@@ -23,7 +23,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -340,6 +343,9 @@ class MainActivity : Activity() {
     private val analysisGlobalStatValues = mutableListOf<TextView>()
     private var analysisEventsToggle: TextView? = null
     private var analysisShowMarkers = true
+    private var analysisSeriesLegend: LinearLayout? = null
+    private var analysisSeriesLegendScroll: HorizontalScrollView? = null
+    private val analysisPresetButtons = mutableListOf<Pair<Long, TextView>>()
     private var comparisonContainer: LinearLayout? = null
     // Barra inferior
     private lateinit var bottomDock: LinearLayout
@@ -1055,7 +1061,14 @@ class MainActivity : Activity() {
                 5 -> {
                     content.addView(infoHeading("Versión instalada: $version"))
                     content.addView(infoParagraph(
-                        "V-1.1\n" +
+                        "V-1.2\n" +
+                            "• Gráficas de ruta: cursor de lectura, eje de tiempo y estadísticas de ventana y ruta.\n" +
+                            "• Mini-mapa navegable, presets de ventana, doble toque y vista ampliada sincronizada.\n" +
+                            "• Inclinación con Roll y Pitch, curvas sombreadas y velocidad con límite y marcas de acelerada/frenada.\n" +
+                            "• Vista combinada Incl. vs Vel. con doble eje y marcadores de eventos agrupados.\n" +
+                            "• Comparativa superpuesta por tiempo, distancia o lugar (GPS ±45 m) con trazado de rutas.\n" +
+                            "• Compartir la gráfica como PNG y manual de uso en PDF dentro de la carpeta APKs.\n\n" +
+                            "V-1.1\n" +
                             "• Detección de curvas unificada y análisis offline de curvas.\n" +
                             "• Nivelador a 0° de roll/pitch y marcas de máximos/mínimos.\n" +
                             "• Brújula de rumbo magnético con dial y valor en grados.\n" +
@@ -3913,6 +3926,9 @@ class MainActivity : Activity() {
         analysisGlobalStatValues.clear()
         analysisEventsToggle = null
         analysisShowMarkers = true
+        analysisSeriesLegend = null
+        analysisSeriesLegendScroll = null
+        analysisPresetButtons.clear()
         comparisonContainer = null
         analysisContent.removeAllViews()
         analysisContent.addView(analysisHeader(formatRideName(file)))
@@ -4167,8 +4183,9 @@ class MainActivity : Activity() {
         val chartsCard = card().apply { setPadding(dp(16), dp(14), dp(14), dp(14)) }
         chartsCard.addView(
             text(
-                "Toca la gráfica para colocar el cursor y leer el valor en ese instante; arrástralo para moverlo. " +
-                    "Arrastra fuera del cursor para desplazarte y usa pinza o botones para el zoom.",
+                "Toca la gráfica para colocar el cursor y leer el valor; arrástralo para moverlo. " +
+                    "Arrastra fuera del cursor para desplazarte, usa pinza o botones para el zoom y el mini-mapa " +
+                    "inferior para saltar a otro tramo. Doble toque: ver la ruta completa.",
                 10, muted
             ).apply { setLineSpacing(dp(2).toFloat(), 1f) }
         )
@@ -4177,7 +4194,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(10), dp(4), dp(8))
         }
         analysisChartChips.clear()
-        listOf("Inclinación", "Velocidad", "A. lateral", "Vibración").forEachIndexed { index, name ->
+        listOf("Inclinación", "Velocidad", "A. lateral", "Vibración", "Incl. vs Vel.").forEachIndexed { index, name ->
             val chip = text(name, 9, secondary, true).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(7), dp(6), dp(7), dp(6))
@@ -4261,10 +4278,74 @@ class MainActivity : Activity() {
         chartsCard.addView(toolsRow)
         styleAnalysisEventsToggle()
 
+        val presetsRow = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        analysisPresetButtons.clear()
+        listOf("30 s" to 30_000L, "1 min" to 60_000L, "5 min" to 300_000L, "Todo" to -1L).forEach { (label, spanMs) ->
+            val preset = text(label, 9, secondary, true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(9), dp(5), dp(9), dp(5))
+                isClickable = true
+                setOnClickListener {
+                    if (spanMs < 0L) chart.resetArchiveZoom() else chart.setArchiveWindow(spanMs)
+                }
+            }
+            analysisPresetButtons.add(spanMs to preset)
+            presetsRow.addView(
+                preset,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(4)
+                }
+            )
+        }
+        presetsRow.addView(View(this), LinearLayout.LayoutParams(0, dp(1), 1f))
+        chartsCard.addView(presetsRow)
+
+        val actionsRow = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        fun chartActionButton(label: String, description: String, onClick: () -> Unit): TextView =
+            text(label, 10, lime, true).apply {
+                gravity = Gravity.CENTER
+                background = pressable(Color.rgb(19, 25, 31), 10, strokeColor = Color.rgb(62, 76, 88))
+                isClickable = true
+                contentDescription = description
+                setOnClickListener { onClick() }
+            }
+        actionsRow.addView(
+            chartActionButton("COMPARTIR PNG", "Exportar la gráfica como imagen PNG") {
+                shareAnalysisChartPng(chart)
+            },
+            LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(6) }
+        )
+        actionsRow.addView(
+            chartActionButton("AMPLIAR", "Ver la gráfica en pantalla completa") {
+                openAnalysisChartFullscreen()
+            },
+            LinearLayout.LayoutParams(0, dp(36), 1f)
+        )
+        chartsCard.addView(actionsRow)
+
         chartsCard.addView(
             chart,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(216))
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(248))
         )
+
+        val seriesLegend = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(8), 0, 0)
+        }
+        analysisSeriesLegend = seriesLegend
+        val seriesLegendScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(seriesLegend)
+        }
+        analysisSeriesLegendScroll = seriesLegendScroll
+        chartsCard.addView(seriesLegendScroll)
 
         val cursorReadout = text("Toca la gráfica para leer el valor en un punto.", 11, muted).apply {
             setPadding(dp(2), dp(10), 0, 0)
@@ -4396,7 +4477,6 @@ class MainActivity : Activity() {
     private fun refreshAnalysisChart() {
         val chart = analysisChartView ?: return
         val result = analysisResult ?: return
-        val data = result.charts
         analysisChartChips.forEachIndexed { index, chip ->
             val active = index == analysisChartIndex
             chip.background = if (active) {
@@ -4406,9 +4486,19 @@ class MainActivity : Activity() {
             }
             chip.setTextColor(if (active) lime else secondary)
         }
-        when (analysisChartIndex) {
+        populateAnalysisChart(chart, result, analysisChartIndex, keepViewport = true)
+        rebuildAnalysisSeriesLegend()
+        updateAnalysisChartReadout()
+    }
+
+    /** Define series, colores y escala de cada tipo de gráfica de análisis. */
+    private fun configureAnalysisChart(chart: TimeSeriesChartView, index: Int) {
+        when (index) {
             0 -> chart.configure(
-                listOf(TimeSeriesChartView.Series("Inclinación", lime)),
+                listOf(
+                    TimeSeriesChartView.Series("Roll", lime),
+                    TimeSeriesChartView.Series("Pitch", cyan)
+                ),
                 decimals = 0, symmetric = true, minSpan = 20f
             )
             1 -> chart.configure(
@@ -4419,36 +4509,82 @@ class MainActivity : Activity() {
                 listOf(TimeSeriesChartView.Series("A. lateral", cyan)),
                 decimals = 2, zeroBase = true, minSpan = 0.2f
             )
+            3 -> chart.configure(
+                listOf(TimeSeriesChartView.Series("Vibración", warning)),
+                decimals = 3, zeroBase = true, minSpan = 0.05f
+            )
+            4 -> chart.configure(
+                listOf(
+                    TimeSeriesChartView.Series("Roll", lime),
+                    TimeSeriesChartView.Series("Velocidad", cyan)
+                ),
+                decimals = 0, symmetric = true, minSpan = 20f,
+                dualAxis = true, secondaryDecimals = 0
+            )
             else -> chart.configure(
                 listOf(TimeSeriesChartView.Series("Vibración", warning)),
                 decimals = 3, zeroBase = true, minSpan = 0.05f
             )
         }
+    }
+
+    /** Series de datos de la gráfica indicada; la primera es la principal para las estadísticas. */
+    private fun analysisChartSeries(data: AnalysisCharts, index: Int): List<FloatArray> = when (index) {
+        0 -> listOf(data.roll, data.pitch)
+        1 -> listOf(data.speed)
+        2 -> listOf(data.lateral)
+        4 -> listOf(data.roll, data.speed)
+        else -> listOf(data.vibration)
+    }
+
+    private fun analysisChartValues(data: AnalysisCharts, index: Int = analysisChartIndex): FloatArray =
+        analysisChartSeries(data, index).first()
+
+    /** Límite de velocidad configurado, o null si está desactivado (200 km/h = sin límite). */
+    private fun analysisSpeedLimitKmh(): Float? {
+        val limit = evalThresholds.speedLimitKmh
+        return if (limit.isFinite() && limit > 0f && limit < 200f) limit else null
+    }
+
+    /** Carga en la vista los datos, series, sombreados, marcas y líneas de referencia del análisis. */
+    private fun populateAnalysisChart(
+        chart: TimeSeriesChartView,
+        result: RideAnalysis,
+        index: Int,
+        keepViewport: Boolean
+    ) {
+        val data = result.charts
+        configureAnalysisChart(chart, index)
         val markers = result.events.map { TimeSeriesChartView.Marker(it.timeMs, blockColor(it.block)) }
+        chart.curveSpans = if (index == 0 || index == 4) {
+            data.curves.map { TimeSeriesChartView.CurveSpan(it.startMs, it.endMs, it.direction) }
+        } else emptyList()
+        val limit = analysisSpeedLimitKmh()
+        chart.referenceLine = if (index == 1 && limit != null) {
+            TimeSeriesChartView.ReferenceLine(limit, danger, "Límite ${limit.roundToInt()} km/h")
+        } else null
+        chart.speedMarks = if (index == 1) {
+            result.events.filter {
+                it.block == RideAnalyzer.BLOCK_SMOOTH &&
+                    (it.kind == RideAnalyzer.KIND_ACCEL || it.kind == RideAnalyzer.KIND_BRAKE)
+            }.map { TimeSeriesChartView.SpeedMark(it.timeMs, it.kind == RideAnalyzer.KIND_BRAKE) }
+        } else emptyList()
         chart.showMarkers = analysisShowMarkers
         chart.setArchivedData(
             data.timesMs,
-            listOf(analysisChartValues(data)),
+            analysisChartSeries(data, index),
             data.spanMs,
             markers,
-            keepViewport = true
+            keepViewport = keepViewport
         )
         chart.highlightedMarkerMs = analysisHighlightMs
-        updateAnalysisChartReadout()
-    }
-
-    private fun analysisChartValues(data: AnalysisCharts): FloatArray = when (analysisChartIndex) {
-        0 -> data.roll
-        1 -> data.speed
-        2 -> data.lateral
-        else -> data.vibration
     }
 
     /** Formatea un valor con la unidad de la gráfica activa. */
     private fun formatAnalysisChartValue(index: Int, value: Float): String {
         if (value.isNaN() || !value.isFinite()) return "—"
         return when (index) {
-            0 -> String.format(Locale.getDefault(), "%.0f°", value)
+            0, 4 -> String.format(Locale.getDefault(), "%.0f°", value)
             1 -> String.format(Locale.getDefault(), "%.0f km/h", value)
             2 -> String.format(Locale.getDefault(), "%.2f g", value)
             else -> String.format(Locale.getDefault(), "%.3f g", value)
@@ -4460,7 +4596,46 @@ class MainActivity : Activity() {
         0 -> "Inclinación"
         1 -> "Velocidad"
         2 -> "A. lateral"
-        else -> "Vibración"
+        3 -> "Vibración"
+        else -> "Incl. vs Vel."
+    }
+
+    /** Texto "serie valor" (o "Roll · Pitch" en inclinación) para el cursor y la vista ampliada. */
+    private fun formatAnalysisCursorValue(index: Int, values: List<Float>): String = when (index) {
+        0 -> "Roll ${formatAnalysisChartValue(0, values.getOrElse(0) { Float.NaN })} · " +
+            "Pitch ${formatAnalysisChartValue(0, values.getOrElse(1) { Float.NaN })}"
+        4 -> "Roll ${formatAnalysisChartValue(0, values.getOrElse(0) { Float.NaN })} · " +
+            "Velocidad ${formatAnalysisChartValue(1, values.getOrElse(1) { Float.NaN })}"
+        else -> "${analysisChartLabel(index)} ${formatAnalysisChartValue(index, values.firstOrNull() ?: Float.NaN)}"
+    }
+
+    /** Línea del cursor con hora, valores y evento cercano. */
+    private fun analysisCursorLine(
+        index: Int,
+        cursorMs: Long,
+        values: List<Float>,
+        events: List<AnalysisEvent>
+    ): String {
+        val nearest = events.minByOrNull { abs(it.timeMs - cursorMs) }
+            ?.takeIf { abs(it.timeMs - cursorMs) <= TimeSeriesChartView.HIGHLIGHT_TOLERANCE_MS }
+        val base = "${formatDuration(cursorMs)} · ${formatAnalysisCursorValue(index, values)}"
+        return if (nearest != null) "$base · Evento: ${nearest.label}" else base
+    }
+
+    /** Estadísticas globales (mín, media, máx) de la serie principal. */
+    private fun analysisGlobalStats(values: FloatArray): Triple<Float, Float, Float>? {
+        var lo = Float.POSITIVE_INFINITY
+        var hi = Float.NEGATIVE_INFINITY
+        var sum = 0.0
+        var count = 0
+        for (value in values) {
+            if (!value.isFinite()) continue
+            lo = kotlin.math.min(lo, value)
+            hi = kotlin.math.max(hi, value)
+            sum += value
+            count++
+        }
+        return if (count == 0) null else Triple(lo, (sum / count).toFloat(), hi)
     }
 
     /** Actualiza el texto del cursor y las estadísticas de la ventana visible y de la ruta. */
@@ -4474,20 +4649,16 @@ class MainActivity : Activity() {
                 readout.text = "Toca la gráfica para leer el valor en un punto."
                 readout.setTextColor(muted)
             } else {
-                val value = chart.valuesAt(cursor).firstOrNull() ?: Float.NaN
-                val nearest = result.events.minByOrNull { abs(it.timeMs - cursor) }
-                    ?.takeIf { abs(it.timeMs - cursor) <= TimeSeriesChartView.HIGHLIGHT_TOLERANCE_MS }
-                val base = "${formatDuration(cursor)} · ${analysisChartLabel(analysisChartIndex)} " +
-                    formatAnalysisChartValue(analysisChartIndex, value)
-                readout.text = if (nearest != null) "$base · Evento: ${nearest.label}" else base
+                readout.text = analysisCursorLine(analysisChartIndex, cursor, chart.valuesAt(cursor), result.events)
                 readout.setTextColor(ink)
             }
         }
+        val seriesNote = if (analysisChartIndex == 0 || analysisChartIndex == 4) "Roll · " else ""
         val stats = chart.windowStats()
         analysisStatsTitle?.text = if (stats == null) {
-            "ESTADÍSTICAS · Ventana visible sin datos"
+            "ESTADÍSTICAS · ${seriesNote}Ventana visible sin datos"
         } else {
-            "ESTADÍSTICAS · Ventana ${formatDuration(stats.startMs)}–${formatDuration(stats.endMs)}"
+            "ESTADÍSTICAS · ${seriesNote}Ventana ${formatDuration(stats.startMs)}–${formatDuration(stats.endMs)}"
         }
         val windowValues = if (stats == null) listOf(Float.NaN, Float.NaN, Float.NaN)
         else listOf(stats.minValue, stats.avgValue, stats.maxValue)
@@ -4497,26 +4668,16 @@ class MainActivity : Activity() {
                 windowValues.getOrElse(index) { Float.NaN }
             )
         }
-        val values = analysisChartValues(result.charts)
-        var lo = Float.POSITIVE_INFINITY
-        var hi = Float.NEGATIVE_INFINITY
-        var sum = 0.0
-        var count = 0
-        for (value in values) {
-            if (!value.isFinite()) continue
-            lo = kotlin.math.min(lo, value)
-            hi = kotlin.math.max(hi, value)
-            sum += value
-            count++
-        }
-        val globalValues = if (count == 0) listOf(Float.NaN, Float.NaN, Float.NaN)
-        else listOf(lo, (sum / count).toFloat(), hi)
+        val global = analysisGlobalStats(analysisChartValues(result.charts))
+        val globalValues = if (global == null) listOf(Float.NaN, Float.NaN, Float.NaN)
+        else listOf(global.first, global.second, global.third)
         analysisGlobalStatValues.forEachIndexed { index, view ->
             view.text = formatAnalysisChartValue(
                 analysisChartIndex,
                 globalValues.getOrElse(index) { Float.NaN }
             )
         }
+        updateAnalysisPresetStyles()
     }
 
     /** Al mover el cursor sobre un evento, lo resalta también en la lista. */
@@ -4556,6 +4717,918 @@ class MainActivity : Activity() {
             pressable(Color.rgb(19, 25, 31), 10, strokeColor = Color.rgb(62, 76, 88))
         }
         toggle.setTextColor(if (analysisShowMarkers) lime else muted)
+    }
+
+    /** Reconstruye la leyenda de series y capas superpuestas según la gráfica activa. */
+    private fun rebuildAnalysisSeriesLegend() {
+        val legend = analysisSeriesLegend ?: return
+        val scroll = analysisSeriesLegendScroll
+        legend.removeAllViews()
+        fun addMarker(view: View, label: String, marginEndOfView: Int = 5) {
+            legend.addView(
+                view,
+                LinearLayout.LayoutParams(view.layoutParams?.width ?: dp(7), view.layoutParams?.height ?: dp(7)).apply {
+                    marginEnd = dp(marginEndOfView)
+                }
+            )
+            legend.addView(
+                text(label, 9, secondary),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(10)
+                }
+            )
+        }
+        fun addDot(color: Int, label: String) {
+            addMarker(View(this).apply { background = circle(color) }, label)
+        }
+        fun addSwatch(color: Int, label: String) {
+            val swatch = View(this).apply {
+                background = GradientDrawable().apply {
+                    setColor(color)
+                    cornerRadius = dp(2).toFloat()
+                }
+            }
+            legend.addView(
+                swatch,
+                LinearLayout.LayoutParams(dp(12), dp(7)).apply { marginEnd = dp(5) }
+            )
+            legend.addView(
+                text(label, 9, secondary),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(10)
+                }
+            )
+        }
+        fun addDashed(color: Int, label: String) {
+            val line = View(this).apply {
+                background = GradientDrawable().apply {
+                    setColor(color)
+                    cornerRadius = dp(1).toFloat()
+                }
+            }
+            legend.addView(
+                line,
+                LinearLayout.LayoutParams(dp(14), dp(2)).apply { marginEnd = dp(5) }
+            )
+            legend.addView(
+                text(label, 9, secondary),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(10)
+                }
+            )
+        }
+        fun addGlyph(symbol: String, color: Int, label: String) {
+            legend.addView(
+                text(symbol, 8, color, true),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(4)
+                }
+            )
+            legend.addView(
+                text(label, 9, secondary),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(10)
+                }
+            )
+        }
+        when (analysisChartIndex) {
+            0 -> {
+                addDot(lime, "Roll")
+                addDot(cyan, "Pitch")
+                addSwatch(Color.argb(110, 190, 245, 75), "Curva derecha")
+                addSwatch(Color.argb(110, 229, 94, 82), "Curva izquierda")
+            }
+            1 -> {
+                addDot(lime, "Velocidad")
+                analysisSpeedLimitKmh()?.let { limit -> addDashed(danger, "Límite ${limit.roundToInt()} km/h") }
+                val marks = analysisChartView?.speedMarks.orEmpty()
+                if (marks.any { !it.braking }) {
+                    addGlyph("▲", lime, "Acelerada")
+                }
+                if (marks.any { it.braking }) {
+                    addGlyph("▼", danger, "Frenada")
+                }
+            }
+            2 -> addDot(cyan, "A. lateral")
+            3 -> addDot(warning, "Vibración")
+            4 -> {
+                addDot(lime, "Roll · eje izq.")
+                addDot(cyan, "Velocidad · eje der.")
+                addSwatch(Color.argb(110, 190, 245, 75), "Curva derecha")
+                addSwatch(Color.argb(110, 229, 94, 82), "Curva izquierda")
+            }
+            else -> addDot(warning, "Vibración")
+        }
+        scroll?.visibility = if (legend.childCount > 0) View.VISIBLE else View.GONE
+    }
+
+    /** Resalta el preset de ventana activo según la duración visible. */
+    private fun updateAnalysisPresetStyles() {
+        if (analysisPresetButtons.isEmpty()) return
+        val chart = analysisChartView ?: return
+        val total = analysisResult?.charts?.spanMs ?: 0L
+        val current = chart.currentWindowSpanMs()
+        analysisPresetButtons.forEach { (spanMs, button) ->
+            val full = spanMs < 0L
+            val expected = if (full) total else kotlin.math.min(spanMs, total).coerceAtLeast(1L)
+            val active = if (total <= 0L) full else current in (expected - 400L)..(expected + 400L)
+            button.background = if (active) {
+                pressable(Color.argb(42, 190, 245, 75), 100, Color.argb(120, 190, 245, 75))
+            } else {
+                pressable(Color.rgb(19, 25, 31), 10, strokeColor = Color.rgb(62, 76, 88))
+            }
+            button.setTextColor(if (active) lime else secondary)
+        }
+    }
+
+    /** Genera un PNG de la gráfica activa (con su zoom y cursor actuales) y lo comparte. */
+    private fun shareAnalysisChartPng(sourceChart: TimeSeriesChartView) {
+        val result = analysisResult ?: return
+        val file = analysisFile
+        if (result.charts.timesMs.isEmpty()) {
+            toast("No hay datos para exportar.")
+            return
+        }
+        try {
+            val index = analysisChartIndex
+            val density = resources.displayMetrics.density
+            val widthPx = (540f * density).toInt().coerceAtLeast(720)
+            val margin = (22f * density).toInt()
+            val chartHeight = (300f * density).toInt()
+            val headerHeight = (118f * density).toInt()
+            val footerHeight = (130f * density).toInt()
+            val heightPx = headerHeight + chartHeight + footerHeight
+
+            val exportChart = TimeSeriesChartView(this)
+            populateAnalysisChart(exportChart, result, index, keepViewport = false)
+            sourceChart.archiveViewport()?.let { (startMs, spanMs) ->
+                exportChart.setArchiveViewportWindow(startMs, spanMs)
+            }
+            exportChart.cursorTimeMs = sourceChart.cursorTimeMs
+            exportChart.highlightedMarkerMs = analysisHighlightMs
+            val chartWidth = widthPx - margin * 2
+            exportChart.measure(
+                View.MeasureSpec.makeMeasureSpec(chartWidth, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(chartHeight, View.MeasureSpec.EXACTLY)
+            )
+            exportChart.layout(0, 0, chartWidth, chartHeight)
+
+            val snapshot = exportChart.archiveViewport()
+            val windowStats = exportChart.windowStats()
+            val global = analysisGlobalStats(analysisChartValues(result.charts))
+            val scaledDensity = resources.displayMetrics.scaledDensity
+            fun sp(value: Float): Float = value * scaledDensity
+            fun paint(color: Int, size: Float, bold: Boolean = false, align: Paint.Align = Paint.Align.LEFT): Paint =
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    this.color = color
+                    textSize = sp(size)
+                    textAlign = align
+                    typeface = Typeface.create("sans-serif", if (bold) Typeface.BOLD else Typeface.NORMAL)
+                }
+
+            val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.rgb(12, 16, 20))
+
+            val left = margin.toFloat()
+            canvas.drawText("RIDERSENSE-LUKY", left, margin + sp(22f), paint(harleyOrange, 22f, bold = true))
+            val routeName = file?.let { formatRideName(it) } ?: "Ruta"
+            val routeBaseline = margin + sp(22f) + sp(24f)
+            canvas.drawText(routeName, left, routeBaseline, paint(ink, 16f, bold = true))
+            val windowText = snapshot?.let { (startMs, spanMs) ->
+                if (result.charts.spanMs > 0L && spanMs >= result.charts.spanMs - 500L) {
+                    "Ruta completa 00:00–${formatDuration(spanMs)}"
+                } else {
+                    "Ventana ${formatDuration(startMs)}–${formatDuration(startMs + spanMs)} de " +
+                        formatDuration(result.charts.spanMs)
+                }
+            } ?: formatDuration(result.charts.spanMs)
+            val seriesLabel = when (index) {
+                0 -> "Inclinación · Roll (lima) y Pitch (cian)"
+                1 -> "Velocidad GPS"
+                2 -> "Aceleración lateral"
+                3 -> "Vibración"
+                else -> "Incl. vs Vel. · Roll (lima, eje izq.) y Velocidad (cian, eje der.)"
+            }
+            canvas.drawText(
+                "$seriesLabel · $windowText",
+                left, routeBaseline + sp(20f), paint(muted, 11f)
+            )
+            val chartTop = headerHeight.toFloat()
+            canvas.save()
+            canvas.translate(left, chartTop)
+            exportChart.draw(canvas)
+            canvas.restore()
+
+            var y = chartTop + chartHeight + sp(22f)
+            val note = if (index == 0 || index == 4) "Roll · " else ""
+            canvas.drawText("ESTADÍSTICAS · ${note}Ventana visible", left, y, paint(muted, 9f, bold = true))
+            y += sp(20f)
+            canvas.drawText(
+                if (windowStats == null) "Sin datos" else
+                    "mín ${formatAnalysisChartValue(index, windowStats.minValue)} · " +
+                        "media ${formatAnalysisChartValue(index, windowStats.avgValue)} · " +
+                        "máx ${formatAnalysisChartValue(index, windowStats.maxValue)}",
+                left, y, paint(secondary, 11f)
+            )
+            y += sp(22f)
+            canvas.drawText(
+                if (global == null) "Ruta completa · sin datos" else
+                    "Ruta completa · mín ${formatAnalysisChartValue(index, global.first)} · " +
+                        "media ${formatAnalysisChartValue(index, global.second)} · " +
+                        "máx ${formatAnalysisChartValue(index, global.third)}",
+                left, y, paint(muted, 11f)
+            )
+            y += sp(24f)
+            canvas.drawText("Generado con RiderSense-Luky ${versionLabel()}", left, y, paint(muted, 9f))
+            exportChart.cursorTimeMs?.let { cursorMs ->
+                canvas.drawText(
+                    "Cursor ${formatDuration(cursorMs)}",
+                    widthPx - margin.toFloat(), y, paint(muted, 9f, align = Paint.Align.RIGHT)
+                )
+            }
+
+            val outDir = File(cacheDir, "shared").apply { mkdirs() }
+            val outFile = File(outDir, "grafica_${file?.nameWithoutExtension ?: "ruta"}.png")
+            FileOutputStream(outFile).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            bitmap.recycle()
+
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", outFile)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Gráfica RiderSense-Luky · $routeName")
+                putExtra(Intent.EXTRA_TEXT, "Gráfica de $routeName generada con RiderSense-Luky.")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = android.content.ClipData.newRawUri("Gráfica RiderSense-Luky", uri)
+            }
+            startActivity(Intent.createChooser(intent, "Compartir gráfica por"))
+        } catch (error: Exception) {
+            toast("No se pudo exportar la gráfica: ${error.localizedMessage ?: "error"}")
+        }
+    }
+
+    /** Serie de una ruta para el índice de métrica de comparación (0 incl., 1 vel., 2 lateral, 3 vibración). */
+    private fun comparisonMetricValues(charts: AnalysisCharts, metric: Int): FloatArray = when (metric) {
+        0 -> charts.roll
+        1 -> charts.speed
+        2 -> charts.lateral
+        else -> charts.vibration
+    }
+
+    /** Remuestrea una serie sobre una rejilla de tiempos común (ms). */
+    private fun resampleChartSeriesToTimes(times: LongArray, values: FloatArray, targetTimes: LongArray): FloatArray {
+        val out = FloatArray(targetTimes.size) { Float.NaN }
+        if (times.isEmpty() || values.isEmpty()) return out
+        val last = times.size - 1
+        var idx = 0
+        for (i in targetTimes.indices) {
+            val target = targetTimes[i]
+            if (target < times[0] || target > times[last] + 500L) continue
+            while (idx < last && times[idx + 1] <= target) idx++
+            val leftValue = values.getOrElse(idx) { Float.NaN }
+            if (idx < last && times[idx + 1] > target) {
+                val rightValue = values.getOrElse(idx + 1) { Float.NaN }
+                val gap = times[idx + 1] - times[idx]
+                if (leftValue.isFinite() && rightValue.isFinite() && gap in 1L..3000L) {
+                    val fraction = (target - times[idx]).toFloat() / gap
+                    out[i] = leftValue + (rightValue - leftValue) * fraction
+                    continue
+                }
+            }
+            if (leftValue.isFinite() && target - times[idx] <= 1000L) out[i] = leftValue
+        }
+        return out
+    }
+
+    /** Valores de una métrica alineados por distancia (metros) usando la distancia GPS acumulada. */
+    private fun distanceAlignedMetricValues(charts: AnalysisCharts, metric: Int, targetMeters: LongArray): FloatArray {
+        val out = FloatArray(targetMeters.size) { Float.NaN }
+        val dist = charts.distanceKm
+        val values = comparisonMetricValues(charts, metric)
+        val size = minOf(dist.size, values.size)
+        val distances = ArrayList<Float>()
+        val metricValues = ArrayList<Float>()
+        var lastDistance = Float.NEGATIVE_INFINITY
+        for (i in 0 until size) {
+            val km = dist[i]
+            if (!km.isFinite()) continue
+            val meters = km * 1000f
+            val value = values.getOrElse(i) { Float.NaN }
+            if (meters > lastDistance + 0.01f) {
+                distances.add(meters)
+                metricValues.add(value)
+                lastDistance = meters
+            } else if (metricValues.isNotEmpty() && value.isFinite() && meters >= lastDistance - 0.01f) {
+                metricValues[metricValues.size - 1] = value
+            }
+        }
+        if (distances.isEmpty()) return out
+        val maxDistance = distances[distances.size - 1]
+        for (t in targetMeters.indices) {
+            val target = targetMeters[t].toFloat()
+            if (target > maxDistance) continue
+            var lo = 0
+            var hi = distances.size - 1
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (distances[mid] < target) lo = mid + 1 else hi = mid
+            }
+            val right = lo
+            if (right == 0) {
+                out[t] = metricValues[0]
+                continue
+            }
+            val left = right - 1
+            val v0 = metricValues[left]
+            val v1 = metricValues[right]
+            val d0 = distances[left]
+            val d1 = distances[right]
+            out[t] = when {
+                v0.isFinite() && v1.isFinite() && d1 > d0 -> {
+                    val fraction = ((target - d0) / (d1 - d0)).coerceIn(0f, 1f)
+                    v0 + (v1 - v0) * fraction
+                }
+                v1.isFinite() -> v1
+                else -> v0
+            }
+        }
+        return out
+    }
+
+    private fun maxDistanceMeters(charts: AnalysisCharts): Float {
+        var maxDistance = 0f
+        for (km in charts.distanceKm) {
+            if (km.isFinite() && km * 1000f > maxDistance) maxDistance = km * 1000f
+        }
+        return maxDistance
+    }
+
+    private fun formatDistanceLabel(meters: Long): String =
+        if (meters >= 1000L) String.format(Locale.getDefault(), "%.2f km", meters / 1000f)
+        else "$meters m"
+
+    /**
+     * Para cada muestra de la ruta actual devuelve el índice de la muestra más cercana de la otra ruta
+     * si están a menos de [radiusMeters], o -1 si no coinciden geográficamente.
+     */
+    private fun nearestGeoMatches(current: AnalysisCharts, other: AnalysisCharts, radiusMeters: Float): IntArray {
+        val currentSize = minOf(current.timesMs.size, current.lat.size, current.lon.size)
+        val result = IntArray(currentSize) { -1 }
+        val otherSize = minOf(other.lat.size, other.lon.size)
+        if (currentSize == 0 || otherSize == 0) return result
+        var latSum = 0.0
+        var latCount = 0
+        for (i in 0 until currentSize) {
+            if (current.lat[i].isFinite() && current.lon[i].isFinite()) {
+                latSum += current.lat[i]
+                latCount++
+            }
+        }
+        if (latCount == 0) return result
+        val cosLat = kotlin.math.cos(Math.toRadians(latSum / latCount))
+        val metersPerLat = 110_540.0
+        val metersPerLon = 111_320.0 * cosLat
+        val otherX = DoubleArray(otherSize)
+        val otherY = DoubleArray(otherSize)
+        for (j in 0 until otherSize) {
+            val lat = other.lat[j]
+            val lon = other.lon[j]
+            if (lat.isFinite() && lon.isFinite()) {
+                otherX[j] = lon * metersPerLon
+                otherY[j] = lat * metersPerLat
+            } else {
+                otherX[j] = Double.NaN
+                otherY[j] = Double.NaN
+            }
+        }
+        val radiusSquared = radiusMeters.toDouble() * radiusMeters.toDouble()
+        for (i in 0 until currentSize) {
+            val lat = current.lat[i]
+            val lon = current.lon[i]
+            if (!lat.isFinite() || !lon.isFinite()) continue
+            val x = lon * metersPerLon
+            val y = lat * metersPerLat
+            var best = -1
+            var bestDistance = Double.MAX_VALUE
+            for (j in 0 until otherSize) {
+                val xj = otherX[j]
+                if (!xj.isFinite()) continue
+                val dx = xj - x
+                val dy = otherY[j] - y
+                val distance = dx * dx + dy * dy
+                if (distance < bestDistance) {
+                    bestDistance = distance
+                    best = j
+                }
+            }
+            if (best >= 0 && bestDistance <= radiusSquared) result[i] = best
+        }
+        return result
+    }
+
+    /** Comparativa gráfica superpuesta entre la ruta actual y las rutas comparadas. */
+    private fun openOverlayChartDialog(
+        current: File,
+        currentResult: RideAnalysis,
+        others: List<Pair<File, RideAnalysis>>
+    ) {
+        val sessions = listOf(current to currentResult) + others
+        if (sessions.size < 2) return
+        if (sessions.any { it.second.charts.timesMs.isEmpty() }) {
+            toast("No hay datos de gráfica suficientes para comparar.")
+            return
+        }
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(panelTop, panelBottom)
+            ).apply {
+                cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), harleyStroke)
+            }
+        }
+        val header = row().apply { gravity = Gravity.CENTER_VERTICAL }
+        val titleCol = column()
+        titleCol.addView(text("Gráficas superpuestas", 15, ink, true))
+        titleCol.addView(
+            text("Elige métrica y alineación", 9, muted).apply {
+                setPadding(0, dp(2), 0, 0)
+            }
+        )
+        header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(
+            text("CERRAR", 11, harleyOrange, true, tracking = 0.08f).apply {
+                gravity = Gravity.CENTER
+                isClickable = true
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = pressable(Color.TRANSPARENT, 10)
+                setOnClickListener { dialog.dismiss() }
+            }
+        )
+        root.addView(header)
+
+        val content = column()
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isVerticalScrollBarEnabled = false
+            addView(content)
+        }
+        val scrollHeight = (resources.displayMetrics.heightPixels * 0.54f).toInt().coerceAtLeast(dp(220))
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight).apply {
+                topMargin = dp(2)
+            }
+        )
+
+        val colors = intArrayOf(lime, cyan, violet, warning)
+        val names = sessions.mapIndexed { i, (file, _) -> if (i == 0) "Actual" else shortRideName(file) }
+
+        val metricChips = mutableListOf<TextView>()
+        val alignChips = mutableListOf<TextView>()
+        var metric = 0
+        var alignMode = 0 // 0 = tiempo, 1 = distancia, 2 = lugar (GPS)
+        var render: () -> Unit = {}
+        val geoMatches = arrayOfNulls<IntArray>(sessions.size)
+
+        fun chip(label: String, onClick: () -> Unit): TextView = text(label, 9, secondary, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+        fun styleChoice(view: TextView, active: Boolean) {
+            view.background = if (active) {
+                pressable(Color.argb(42, 190, 245, 75), 100, Color.argb(120, 190, 245, 75))
+            } else {
+                pressable(Color.rgb(21, 28, 34), 100, Color.rgb(43, 53, 62))
+            }
+            view.setTextColor(if (active) lime else secondary)
+        }
+
+        val metricRow = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(3))
+        }
+        listOf("Inclinación", "Velocidad", "A. lateral", "Vibración").forEachIndexed { index, label ->
+            val choice = chip(label) {
+                metric = index
+                render()
+            }
+            metricChips.add(choice)
+            metricRow.addView(
+                choice,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { marginEnd = dp(4) }
+            )
+        }
+        content.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(metricRow)
+        })
+
+        val alignRow = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(4))
+        }
+        alignRow.addView(
+            text("Alinear por", 9, muted, true),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { marginEnd = dp(8) }
+        )
+        listOf("Tiempo" to 0, "Distancia" to 1, "Lugar (GPS)" to 2).forEach { (label, mode) ->
+            val choice = chip(label) {
+                alignMode = mode
+                render()
+            }
+            alignChips.add(choice)
+            alignRow.addView(
+                choice,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { marginEnd = dp(4) }
+            )
+        }
+        content.addView(alignRow)
+
+        val geoNote = text(
+            "En modo lugar solo se dibuja la otra ruta en los tramos a menos de " +
+                "${GPS_MATCH_RADIUS_M.toInt()} m de la actual.",
+            9, muted
+        ).apply {
+            setPadding(dp(2), 0, 0, dp(4))
+            setLineSpacing(dp(2).toFloat(), 1f)
+            visibility = View.GONE
+        }
+        content.addView(geoNote)
+
+        val chart = TimeSeriesChartView(this)
+        val chartHeight = (resources.displayMetrics.heightPixels * 0.30f).toInt().coerceAtLeast(dp(200))
+        content.addView(
+            chart,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, chartHeight)
+        )
+
+        val readout = text("Toca la gráfica para leer los valores en un punto.", 10, muted).apply {
+            setPadding(dp(2), dp(8), 0, 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            fontFeatureSettings = "tnum"
+        }
+        content.addView(readout)
+
+        val mapView = RouteMapView(this)
+        mapView.setTracks(
+            sessions.mapIndexed { i, (_, r) ->
+                RouteMapView.Track(r.charts.lat, r.charts.lon, colors[i % colors.size])
+            }
+        )
+        content.addView(
+            mapView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(96)).apply {
+                topMargin = dp(6)
+            }
+        )
+
+        val tableScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val table = column().apply { setPadding(0, dp(8), 0, 0) }
+        tableScroll.addView(table)
+        content.addView(tableScroll)
+
+        fun updateReadout() {
+            val cursor = chart.cursorTimeMs
+            if (cursor == null) {
+                readout.text = "Toca la gráfica para leer los valores en un punto."
+                readout.setTextColor(muted)
+                return
+            }
+            val values = chart.valuesAt(cursor)
+            val xText = if (alignMode == 1) formatDistanceLabel(cursor) else formatDuration(cursor)
+            val parts = values.mapIndexed { i, value ->
+                "${names.getOrElse(i) { "" }} ${formatAnalysisChartValue(metric, value)}"
+            }
+            readout.text = "$xText · " + parts.joinToString(" · ")
+            readout.setTextColor(ink)
+        }
+        chart.onCursorChanged = { updateReadout() }
+        chart.onViewportChanged = { updateReadout() }
+
+        fun rebuildTable() {
+            table.removeAllViews()
+            val labelWidth = 82
+            val colWidth = 86
+            fun headerCell(value: String, color: Int, width: Int): TextView = text(value, 9, color, true).apply {
+                gravity = Gravity.START
+                maxLines = 2
+                setPadding(dp(3), dp(4), dp(5), dp(4))
+                layoutParams = LinearLayout.LayoutParams(dp(width), ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            val headerRow = row()
+            headerRow.addView(headerCell("MÉTRICA", secondary, labelWidth))
+            sessions.forEachIndexed { i, _ ->
+                headerRow.addView(headerCell(names[i], colors[i % colors.size], colWidth))
+            }
+            table.addView(headerRow)
+            fun statRow(label: String, stats: List<Float?>) {
+                val line = row().apply { gravity = Gravity.CENTER_VERTICAL }
+                line.addView(
+                    text(label, 9, muted, true).apply { setPadding(dp(3), dp(5), dp(5), dp(5)) },
+                    LinearLayout.LayoutParams(dp(labelWidth), ViewGroup.LayoutParams.WRAP_CONTENT)
+                )
+                stats.forEachIndexed { i, value ->
+                    line.addView(
+                        text(
+                            if (value == null) "—" else formatAnalysisChartValue(metric, value),
+                            11, if (i == 0) ink else secondary, true
+                        ).apply {
+                            fontFeatureSettings = "tnum"
+                            setPadding(dp(3), dp(5), dp(5), dp(5))
+                        },
+                        LinearLayout.LayoutParams(dp(colWidth), ViewGroup.LayoutParams.WRAP_CONTENT)
+                    )
+                }
+                table.addView(line)
+            }
+            val metricValues = sessions.map { (_, r) -> comparisonMetricValues(r.charts, metric) }
+            val averages = metricValues.map { values ->
+                var sum = 0.0
+                var count = 0
+                for (value in values) {
+                    if (value.isFinite()) {
+                        sum += value
+                        count++
+                    }
+                }
+                if (count == 0) null else (sum / count).toFloat()
+            }
+            val maximums = metricValues.map { values ->
+                var top = Float.NEGATIVE_INFINITY
+                var count = 0
+                for (value in values) {
+                    if (value.isFinite()) {
+                        if (value > top) top = value
+                        count++
+                    }
+                }
+                if (count == 0) null else top
+            }
+            statRow("Media", averages)
+            statRow("Máx", maximums)
+            if (alignMode == 2) {
+                val baseCharts = sessions[0].second.charts
+                val baseSize = minOf(baseCharts.timesMs.size, baseCharts.lat.size, baseCharts.lon.size)
+                var gpsPoints = 0
+                for (i in 0 until baseSize) {
+                    if (baseCharts.lat[i].isFinite() && baseCharts.lon[i].isFinite()) gpsPoints++
+                }
+                val coverageRow = row().apply { gravity = Gravity.CENTER_VERTICAL }
+                coverageRow.addView(
+                    text("Coincide GPS", 9, muted, true).apply { setPadding(dp(3), dp(5), dp(5), dp(5)) },
+                    LinearLayout.LayoutParams(dp(labelWidth), ViewGroup.LayoutParams.WRAP_CONTENT)
+                )
+                coverageRow.addView(
+                    text(if (gpsPoints == 0) "—" else "100 %", 11, ink, true).apply {
+                        fontFeatureSettings = "tnum"
+                        setPadding(dp(3), dp(5), dp(5), dp(5))
+                    },
+                    LinearLayout.LayoutParams(dp(colWidth), ViewGroup.LayoutParams.WRAP_CONTENT)
+                )
+                for (i in 1 until sessions.size) {
+                    val matches = geoMatches[i] ?: IntArray(0)
+                    val matched = matches.count { it >= 0 }
+                    val percent = if (gpsPoints == 0) null else matched * 100f / gpsPoints
+                    coverageRow.addView(
+                        text(
+                            if (percent == null) "—" else String.format(Locale.getDefault(), "%.0f %%", percent),
+                            11, secondary, true
+                        ).apply {
+                            fontFeatureSettings = "tnum"
+                            setPadding(dp(3), dp(5), dp(5), dp(5))
+                        },
+                        LinearLayout.LayoutParams(dp(colWidth), ViewGroup.LayoutParams.WRAP_CONTENT)
+                    )
+                }
+                table.addView(coverageRow)
+            }
+        }
+
+        render = {
+            metricChips.forEachIndexed { i, choice -> styleChoice(choice, i == metric) }
+            alignChips.forEachIndexed { i, choice -> styleChoice(choice, i == alignMode) }
+            geoNote.visibility = if (alignMode == 2) View.VISIBLE else View.GONE
+            val seriesList = sessions.mapIndexed { i, _ ->
+                TimeSeriesChartView.Series(names[i], colors[i % colors.size])
+            }
+            when (metric) {
+                0 -> chart.configure(seriesList, decimals = 0, symmetric = true, minSpan = 20f)
+                1 -> chart.configure(seriesList, decimals = 0, zeroBase = true, minSpan = 10f)
+                2 -> chart.configure(seriesList, decimals = 2, zeroBase = true, minSpan = 0.2f)
+                else -> chart.configure(seriesList, decimals = 3, zeroBase = true, minSpan = 0.05f)
+            }
+            chart.distanceAxis = alignMode == 1
+            chart.showMarkers = false
+            when (alignMode) {
+                0 -> {
+                    val maxSpan = sessions.maxOf { it.second.charts.spanMs }.coerceAtLeast(1L)
+                    val step = 500L
+                    val count = (maxSpan / step).toInt() + 1
+                    val times = LongArray(count) { it * step }
+                    val values = sessions.map { (_, r) ->
+                        resampleChartSeriesToTimes(r.charts.timesMs, comparisonMetricValues(r.charts, metric), times)
+                    }
+                    chart.setArchivedData(times, values, maxSpan, emptyList(), keepViewport = false)
+                }
+                1 -> {
+                    val maxMeters = sessions.maxOf { maxDistanceMeters(it.second.charts) }
+                    if (maxMeters < 10f) {
+                        chart.setArchivedData(
+                            LongArray(0), sessions.map { FloatArray(0) }, 1L, emptyList(), keepViewport = false
+                        )
+                    } else {
+                        val span = maxMeters.roundToInt().toLong().coerceAtLeast(1L)
+                        val count = minOf(600L, span + 1L).toInt().coerceAtLeast(2)
+                        val times = LongArray(count) { span * it / (count - 1) }
+                        val values = sessions.map { (_, r) -> distanceAlignedMetricValues(r.charts, metric, times) }
+                        chart.setArchivedData(times, values, span, emptyList(), keepViewport = false)
+                    }
+                }
+                else -> {
+                    val base = sessions[0].second.charts
+                    val times = base.timesMs
+                    val values = sessions.mapIndexed { i, (_, r) ->
+                        val metricValues = comparisonMetricValues(r.charts, metric)
+                        if (i == 0) {
+                            metricValues
+                        } else {
+                            val matches = geoMatches[i]
+                                ?: nearestGeoMatches(base, r.charts, GPS_MATCH_RADIUS_M).also { geoMatches[i] = it }
+                            FloatArray(times.size) { index ->
+                                val match = matches.getOrElse(index) { -1 }
+                                if (match >= 0) metricValues.getOrElse(match) { Float.NaN } else Float.NaN
+                            }
+                        }
+                    }
+                    chart.setArchivedData(times, values, base.spanMs, emptyList(), keepViewport = false)
+                }
+            }
+            rebuildTable()
+            updateReadout()
+        }
+
+        render()
+        dialog.setContentView(root)
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            val maxWidth = resources.displayMetrics.widthPixels - dp(20)
+            val width = (resources.displayMetrics.widthPixels * 0.96f).toInt().coerceAtMost(maxWidth)
+            setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+    }
+
+    /** Abre la gráfica activa en un diálogo grande con su propio cursor, zoom y mini-mapa. */
+    private fun openAnalysisChartFullscreen() {
+        val result = analysisResult ?: return
+        val mainChart = analysisChartView ?: return
+        if (result.charts.timesMs.isEmpty()) {
+            toast("No hay datos para ampliar en esta ruta.")
+            return
+        }
+        val index = analysisChartIndex
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(panelTop, panelBottom)
+            ).apply {
+                cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), harleyStroke)
+            }
+        }
+        val header = row().apply { gravity = Gravity.CENTER_VERTICAL }
+        val titleCol = column()
+        titleCol.addView(text(analysisChartLabel(index), 15, ink, true))
+        titleCol.addView(
+            text("Doble toque: ver toda la ruta · mini-mapa para desplazarte", 9, muted).apply {
+                setPadding(0, dp(2), 0, 0)
+            }
+        )
+        header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(
+            text("CERRAR", 11, harleyOrange, true, tracking = 0.08f).apply {
+                gravity = Gravity.CENTER
+                isClickable = true
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = pressable(Color.TRANSPARENT, 10)
+                setOnClickListener { dialog.dismiss() }
+            }
+        )
+        root.addView(header)
+
+        val dialogChart = TimeSeriesChartView(this)
+        populateAnalysisChart(dialogChart, result, index, keepViewport = false)
+        mainChart.archiveViewport()?.let { (startMs, spanMs) ->
+            dialogChart.setArchiveViewportWindow(startMs, spanMs)
+        }
+        mainChart.cursorTimeMs?.let { dialogChart.cursorTimeMs = it }
+
+        val dialogReadout = text("", 11, ink).apply {
+            setPadding(dp(2), dp(10), 0, 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            fontFeatureSettings = "tnum"
+        }
+        val dialogStats = text("", 9, secondary).apply {
+            setPadding(dp(2), dp(6), 0, 0)
+            fontFeatureSettings = "tnum"
+        }
+        fun updateDialogTexts() {
+            val cursor = dialogChart.cursorTimeMs
+            if (cursor == null) {
+                dialogReadout.text = "Toca la gráfica para leer el valor en un punto."
+                dialogReadout.setTextColor(muted)
+            } else {
+                dialogReadout.text = analysisCursorLine(index, cursor, dialogChart.valuesAt(cursor), result.events)
+                dialogReadout.setTextColor(ink)
+            }
+            val stats = dialogChart.windowStats()
+            val seriesNote = if (index == 0 || index == 4) "Roll · " else ""
+            dialogStats.text = if (stats == null) {
+                "ESTADÍSTICAS · ${seriesNote}Ventana visible sin datos"
+            } else {
+                "ESTADÍSTICAS · ${seriesNote}Ventana ${formatDuration(stats.startMs)}–${formatDuration(stats.endMs)} · " +
+                    "mín ${formatAnalysisChartValue(index, stats.minValue)} · " +
+                    "media ${formatAnalysisChartValue(index, stats.avgValue)} · " +
+                    "máx ${formatAnalysisChartValue(index, stats.maxValue)}"
+            }
+        }
+        dialogChart.onCursorChanged = { updateDialogTexts() }
+        dialogChart.onViewportChanged = { updateDialogTexts() }
+
+        val presetRow = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        listOf("30 s" to 30_000L, "1 min" to 60_000L, "5 min" to 300_000L, "Todo" to -1L).forEach { (label, spanMs) ->
+            val preset = text(label, 9, lime, true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = pressable(Color.rgb(19, 25, 31), 10, strokeColor = Color.rgb(62, 76, 88))
+                isClickable = true
+                setOnClickListener {
+                    if (spanMs < 0L) dialogChart.resetArchiveZoom() else dialogChart.setArchiveWindow(spanMs)
+                }
+            }
+            presetRow.addView(
+                preset,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(4)
+                }
+            )
+        }
+        presetRow.addView(View(this), LinearLayout.LayoutParams(0, dp(1), 1f))
+        presetRow.addView(
+            text("COMPARTIR PNG", 9, lime, true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = pressable(Color.rgb(19, 25, 31), 10, strokeColor = Color.rgb(62, 76, 88))
+                isClickable = true
+                contentDescription = "Exportar la gráfica ampliada como imagen PNG"
+                setOnClickListener { shareAnalysisChartPng(dialogChart) }
+            }
+        )
+        root.addView(presetRow)
+
+        val chartHeight = (resources.displayMetrics.heightPixels * 0.42f).toInt().coerceAtLeast(dp(240))
+        root.addView(
+            dialogChart,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, chartHeight)
+        )
+        root.addView(dialogReadout)
+        root.addView(dialogStats)
+        updateDialogTexts()
+
+        dialog.setOnDismissListener {
+            dialogChart.archiveViewport()?.let { (startMs, spanMs) ->
+                mainChart.setArchiveViewportWindow(startMs, spanMs)
+            }
+            mainChart.cursorTimeMs = dialogChart.cursorTimeMs
+        }
+        dialog.setContentView(root)
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            val maxWidth = resources.displayMetrics.widthPixels - dp(20)
+            val width = (resources.displayMetrics.widthPixels * 0.96f).toInt().coerceAtMost(maxWidth)
+            setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
     }
 
     /** Salta al evento anterior o siguiente; da la vuelta al llegar a un extremo. */
@@ -4664,7 +5737,7 @@ class MainActivity : Activity() {
         val thresholds = evalThresholds
         val currentResult = analysisResult ?: return
         Thread {
-            val others = files.map { it to RideAnalyzer.analyze(it, thresholds, includeCharts = false) }
+            val others = files.map { it to RideAnalyzer.analyze(it, thresholds, includeCharts = true) }
             runOnUiThread {
                 if (token != analysisCompareToken || currentScreen != SCREEN_ANALYSIS) return@runOnUiThread
                 renderComparison(current, currentResult, others)
@@ -4789,6 +5862,18 @@ class MainActivity : Activity() {
                 setLineSpacing(dp(2).toFloat(), 1f)
             }
         )
+        if (others.isNotEmpty()) {
+            card.addView(
+                button("Ver gráficas superpuestas", Color.TRANSPARENT, lime).apply {
+                    textSize = 13f
+                    background = pressable(Color.TRANSPARENT, 14, strokeColor = Color.rgb(62, 76, 88))
+                    setOnClickListener { openOverlayChartDialog(current, currentResult, others) }
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply {
+                    topMargin = dp(10)
+                }
+            )
+        }
         container.addView(card)
     }
 
@@ -5051,6 +6136,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val PERMISSIONS_REQUEST = 7
+        /** Radio (m) para considerar que dos rutas pasan por el mismo punto geográfico. */
+        private const val GPS_MATCH_RADIUS_M = 45f
         private const val EXPORT_REQUEST = 8
         private const val IMPORT_REQUEST = 9
         private const val ACTION_SCAN = "scan"

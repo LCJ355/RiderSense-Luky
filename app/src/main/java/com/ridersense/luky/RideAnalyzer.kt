@@ -42,13 +42,25 @@ data class BlockResult(
     val summary: String
 )
 
+/** Curva detectada en la sesión, con tiempos relativos al inicio para sombrearla en la gráfica. */
+data class ChartCurve(
+    val startMs: Long,
+    val endMs: Long,
+    val direction: Int
+)
+
 /** Series remuestreadas (cada ~0,5 s) para dibujar la sesión completa en las gráficas. */
 data class AnalysisCharts(
     val timesMs: LongArray,
     val roll: FloatArray,
+    val pitch: FloatArray,
     val speed: FloatArray,
     val lateral: FloatArray,
     val vibration: FloatArray,
+    val distanceKm: FloatArray,
+    val lat: DoubleArray,
+    val lon: DoubleArray,
+    val curves: List<ChartCurve>,
     val spanMs: Long
 )
 
@@ -92,6 +104,7 @@ object RideAnalyzer {
     fun analyze(file: File, thresholds: EvalThresholds, includeCharts: Boolean = true): RideAnalysis {
         val imuT = ArrayList<Long>()
         val imuRoll = ArrayList<Float>()
+        val imuPitch = ArrayList<Float>()
         val imuAx = ArrayList<Float>()
         val imuAy = ArrayList<Float>()
         val imuAz = ArrayList<Float>()
@@ -134,6 +147,7 @@ object RideAnalyzer {
                         gpsLon.add(lon)
                     } else if (type == "IMU") {
                         val roll = c[15].trim().toFloatOrNull() ?: Float.NaN
+                        val pitch = c.getOrNull(16)?.trim()?.toFloatOrNull() ?: Float.NaN
                         val ax = c[9].trim().toFloatOrNull() ?: Float.NaN
                         val ay = c[10].trim().toFloatOrNull() ?: Float.NaN
                         val az = c[11].trim().toFloatOrNull() ?: Float.NaN
@@ -144,6 +158,7 @@ object RideAnalyzer {
                         val curveAngle = c.getOrNull(40)?.trim()?.toFloatOrNull() ?: Float.NaN
                         imuT.add(elapsed)
                         imuRoll.add(roll)
+                        imuPitch.add(pitch)
                         imuAx.add(ax)
                         imuAy.add(ay)
                         imuAz.add(az)
@@ -173,6 +188,7 @@ object RideAnalyzer {
         var excessSec = 0f
         val limitActive = thresholds.speedLimitKmh < 199.5f
         val intervals = ArrayList<Interval>()
+        val gpsStepKm = FloatArray(nGps)
         var gpsGapMs = 0L
         for (i in 0 until nGps - 1) {
             val dtMs = gpsT[i + 1] - gpsT[i]
@@ -197,13 +213,23 @@ object RideAnalyzer {
             if (vAvg >= MOVING_KMH) {
                 movingMs += dtMs
                 // v (km/h) / 3,6 = m/s; por dt (s) da metros; entre 1000 pasa a km.
-                distanceKm += vAvg / 3.6f * dt / 1000f
+                val added = vAvg / 3.6f * dt / 1000f
+                distanceKm += added
+                gpsStepKm[i + 1] = added
             }
             if (limitActive && vAvg > thresholds.speedLimitKmh) excessSec += dt
             if (v1.isFinite() && v2.isFinite()) {
                 val a = ((v2 - v1) / 3.6f) / dt
                 intervals.add(Interval(gpsT[i], gpsT[i + 1], a, dtMs.toFloat()))
             }
+        }
+
+        // Distancia acumulada por fix GPS (km), con el mismo criterio que la distancia total.
+        val gpsDistKm = FloatArray(nGps)
+        var gpsAccKm = 0f
+        for (i in 0 until nGps) {
+            gpsAccKm += gpsStepKm[i]
+            gpsDistKm[i] = gpsAccKm
         }
 
         // Velocidad máxima ignorando picos aislados sin respaldo en un fix vecino.
@@ -341,10 +367,21 @@ object RideAnalyzer {
                 )
             }
         }
+        val chartCurves = if (detectedCurves.isEmpty() || imuT.isEmpty()) emptyList() else {
+            val imuBase = imuT.first()
+            detectedCurves.map { curve ->
+                ChartCurve(
+                    startMs = (imuBase + curve.startMs - t0).coerceAtLeast(0L),
+                    endMs = (imuBase + curve.endMs - t0).coerceAtLeast(0L),
+                    direction = if (curve.direction >= 0) 1 else -1
+                )
+            }
+        }
         if (nImu >= 20) {
             val thrLean = thresholds.leanHighDeg
             val minSpeed = thresholds.leanMinSpeedKmh
             val leanish = ArrayList<Float>()
+
             var evalMs = 0f
             var overMs = 0f
             var inSeg = false
@@ -576,8 +613,17 @@ object RideAnalyzer {
             else -> "Agresivo"
         }
 
-        val charts = if (includeCharts) buildCharts(durationMs, t0, imuT, filteredRoll, hpAbs, gpsT, gpsSpeed) else
-            AnalysisCharts(LongArray(0), FloatArray(0), FloatArray(0), FloatArray(0), FloatArray(0), durationMs)
+        val charts = if (includeCharts) {
+            buildCharts(
+                durationMs, t0, imuT, filteredRoll, imuPitch, hpAbs, gpsT, gpsSpeed, gpsDistKm,
+                gpsLat, gpsLon, chartCurves
+            )
+        } else {
+            AnalysisCharts(
+                LongArray(0), FloatArray(0), FloatArray(0), FloatArray(0), FloatArray(0), FloatArray(0),
+                FloatArray(0), DoubleArray(0), DoubleArray(0), emptyList(), durationMs
+            )
+        }
 
         return RideAnalysis(
             durationMs = durationMs,
@@ -778,9 +824,14 @@ object RideAnalyzer {
         t0: Long,
         imuT: List<Long>,
         filteredRoll: FloatArray,
+        imuPitch: List<Float>,
         hpAbs: FloatArray,
         gpsT: List<Long>,
-        gpsSpeed: List<Float>
+        gpsSpeed: List<Float>,
+        gpsDistKm: FloatArray,
+        gpsLat: List<Double>,
+        gpsLon: List<Double>,
+        curves: List<ChartCurve>
     ): AnalysisCharts {
         val nImu = imuT.size
         val nGps = gpsT.size
@@ -788,9 +839,13 @@ object RideAnalyzer {
         val count = (durationMs / step).toInt() + 1
         val times = LongArray(count)
         val rollOut = FloatArray(count) { Float.NaN }
+        val pitchOut = FloatArray(count) { Float.NaN }
         val speedOut = FloatArray(count) { Float.NaN }
         val lateralOut = FloatArray(count) { Float.NaN }
         val vibrOut = FloatArray(count) { Float.NaN }
+        val distanceOut = FloatArray(count) { Float.NaN }
+        val latOut = DoubleArray(count) { Double.NaN }
+        val lonOut = DoubleArray(count) { Double.NaN }
 
         // Buckets de 500 ms con la media cuadrática de la vibración.
         val bucketCount = (durationMs / 500L).toInt() + 1
@@ -817,21 +872,47 @@ object RideAnalyzer {
                 val r = filteredRoll.getOrElse(pImu) { Float.NaN }
                 if (r.isFinite()) roll = r
             }
+            var pitch = Float.NaN
+            if (nImu > 0 && abs >= imuT[pImu] && abs - imuT[pImu] <= 700) {
+                val p = imuPitch.getOrElse(pImu) { Float.NaN }
+                if (p.isFinite()) pitch = p
+            }
             while (pGps + 1 < nGps && gpsT[pGps + 1] <= abs) pGps++
             var speed = Float.NaN
             if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= 3500) {
                 val v = gpsSpeed[pGps]
                 if (v.isFinite()) speed = v
             }
+            var distance = Float.NaN
+            if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= 3500) {
+                val d = gpsDistKm.getOrElse(pGps) { Float.NaN }
+                if (d.isFinite()) distance = d
+            }
+            var lat = Double.NaN
+            var lon = Double.NaN
+            if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= 3500) {
+                val la = gpsLat.getOrElse(pGps) { Double.NaN }
+                val lo = gpsLon.getOrElse(pGps) { Double.NaN }
+                if (la.isFinite() && lo.isFinite()) {
+                    lat = la
+                    lon = lo
+                }
+            }
             rollOut[g] = roll
+            pitchOut[g] = pitch
             speedOut[g] = speed
             if (roll.isFinite() && speed.isFinite() && speed >= MOVING_KMH) {
                 val clamped = min(abs(roll), 75f)
                 lateralOut[g] = tan(Math.toRadians(clamped.toDouble())).toFloat()
             }
             vibrOut[g] = bucketRms[(rel / 500L).toInt().coerceIn(0, bucketCount - 1)]
+            distanceOut[g] = distance
+            latOut[g] = lat
+            lonOut[g] = lon
         }
-        return AnalysisCharts(times, rollOut, speedOut, lateralOut, vibrOut, durationMs)
+        return AnalysisCharts(
+            times, rollOut, pitchOut, speedOut, lateralOut, vibrOut, distanceOut, latOut, lonOut, curves, durationMs
+        )
     }
 
     private fun emptyAnalysis(file: File): RideAnalysis {
@@ -847,7 +928,10 @@ object RideAnalyzer {
             vibrRmsG = null, blocks = blocks, events = emptyList(),
             globalScore = null, profile = "Datos insuficientes",
             warnings = listOf("No se pudo leer la sesión ${file.name}."),
-            charts = AnalysisCharts(LongArray(0), FloatArray(0), FloatArray(0), FloatArray(0), FloatArray(0), 0L)
+            charts = AnalysisCharts(
+                LongArray(0), FloatArray(0), FloatArray(0), FloatArray(0), FloatArray(0), FloatArray(0),
+                FloatArray(0), DoubleArray(0), DoubleArray(0), emptyList(), 0L
+            )
         )
     }
 

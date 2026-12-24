@@ -3,6 +3,7 @@ package com.ridersense.luky
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
@@ -31,6 +32,12 @@ class TimeSeriesChartView @JvmOverloads constructor(
     data class Series(val label: String, val color: Int)
     /** Marca vertical de un evento sobre la gráfica (hora en ms desde el inicio de la sesión). */
     data class Marker(val timeMs: Long, val color: Int)
+    /** Tramo de curva detectado para sombrear en la gráfica (direction > 0 derecha, < 0 izquierda). */
+    data class CurveSpan(val startMs: Long, val endMs: Long, val direction: Int)
+    /** Marca de acelerada (braking = false) o frenada (braking = true). */
+    data class SpeedMark(val timeMs: Long, val braking: Boolean)
+    /** Línea horizontal de referencia, como el límite de velocidad. */
+    data class ReferenceLine(val value: Float, val color: Int, val label: String)
     /** Resumen de la primera serie dentro de la ventana visible (sin contar huecos NaN). */
     data class WindowStats(
         val startMs: Long,
@@ -87,6 +94,44 @@ class TimeSeriesChartView @JvmOverloads constructor(
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         fontFeatureSettings = "tnum"
     }
+    private val curvePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val referencePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+        pathEffect = DashPathEffect(floatArrayOf(6f * density, 5f * density), 0f)
+    }
+    private val referenceTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 9f * scaledDensity
+        textAlign = Paint.Align.LEFT
+        typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        fontFeatureSettings = "tnum"
+    }
+    private val speedMarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val overviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val overviewBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val overviewWindowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val overviewFramePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * density
+    }
+    private val overviewPath = Path()
+    private val clusterBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val clusterTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 8f * scaledDensity
+        typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        fontFeatureSettings = "tnum"
+    }
+    private val rightAxisTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 9f * scaledDensity
+        textAlign = Paint.Align.LEFT
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        fontFeatureSettings = "tnum"
+    }
     private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
 
     private var archiveMode = false
@@ -95,12 +140,20 @@ class TimeSeriesChartView @JvmOverloads constructor(
     private var archiveWindowMs = 1L
     private var dragActive = false
     private var cursorDrag = false
+    private var overviewDrag = false
     private var multiTouch = false
     private var downX = 0f
     private var downY = 0f
     private var dragMoved = false
     private var dragLastX = 0f
+    private var lastTapTime = 0L
+    private var lastTapX = 0f
+    private var lastTapY = 0f
     private var markers: List<Marker> = emptyList()
+    private var overviewTimesMs: LongArray = LongArray(0)
+    private var overviewValues: FloatArray = FloatArray(0)
+    private var overviewLow = 0f
+    private var overviewHigh = 1f
 
     private var series: List<Series> = emptyList()
     private val samples = mutableListOf<ArrayDeque<Sample>>()
@@ -110,6 +163,8 @@ class TimeSeriesChartView @JvmOverloads constructor(
     private var symmetric = false
     private var zeroBase = false
     private var minSpan = 1f
+    private var dualAxis = false
+    private var secondaryDecimals = 1
 
     /** Segundos visibles en el eje X. */
     var windowSeconds: Int = 30
@@ -123,8 +178,8 @@ class TimeSeriesChartView @JvmOverloads constructor(
             if (!archiveMode) return false
             val newSpan = (archiveWindowMs / detector.scaleFactor).toLong()
                 .coerceIn(MIN_ARCHIVE_WINDOW_MS, archiveSpanMs)
-            val plotLeft = 36f * density
-            val plotRight = width - 6f * density
+            val plotLeft = plotLeft()
+            val plotRight = plotRight()
             val ratio = ((detector.focusX - plotLeft) / (plotRight - plotLeft)).coerceIn(0f, 1f)
             val focusTime = archiveStartMs + (archiveWindowMs * ratio).toLong()
             setArchiveViewport(focusTime - (newSpan * ratio).toLong(), newSpan)
@@ -157,11 +212,40 @@ class TimeSeriesChartView @JvmOverloads constructor(
             invalidate()
         }
 
+    /** Eje X en distancia (metros en ms sintéticos) en lugar de tiempo; para comparativas. */
+    var distanceAxis: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
     /** Se invoca cuando cambia la ventana visible (zoom, desplazamiento o carga de datos). */
     var onViewportChanged: (() -> Unit)? = null
 
     /** Se invoca al colocar, mover o quitar el cursor de lectura. */
     var onCursorChanged: ((Long?) -> Unit)? = null
+
+    /** Tramos de curva a sombrear (solo se dibujan en modo archivo). */
+    var curveSpans: List<CurveSpan> = emptyList()
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    /** Marcas de acelerada/frenada sobre la gráfica de velocidad. */
+    var speedMarks: List<SpeedMark> = emptyList()
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    /** Línea horizontal de referencia opcional (límite de velocidad). */
+    var referenceLine: ReferenceLine? = null
+        set(value) {
+            field = value
+            invalidate()
+        }
 
     /**
      * Define las series de la gráfica. `fixedMin`/`fixedMax` fijan el rango vertical;
@@ -174,7 +258,9 @@ class TimeSeriesChartView @JvmOverloads constructor(
         fixedMax: Float? = null,
         symmetric: Boolean = false,
         zeroBase: Boolean = false,
-        minSpan: Float = 1f
+        minSpan: Float = 1f,
+        dualAxis: Boolean = false,
+        secondaryDecimals: Int = decimals
     ) {
         this.series = series
         this.decimals = decimals
@@ -183,9 +269,17 @@ class TimeSeriesChartView @JvmOverloads constructor(
         this.symmetric = symmetric
         this.zeroBase = zeroBase
         this.minSpan = minSpan
+        this.dualAxis = dualAxis && series.size > 1
+        this.secondaryDecimals = secondaryDecimals
+        distanceAxis = false
         archiveMode = false
         markers = emptyList()
+        curveSpans = emptyList()
+        speedMarks = emptyList()
+        referenceLine = null
         highlightedMarkerMs = null
+        lastTapTime = 0L
+        overviewDrag = false
         samples.clear()
         repeat(series.size) { samples.add(ArrayDeque()) }
         invalidate()
@@ -231,6 +325,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 buffer.addLast(Sample(timesMs[i], array?.getOrNull(i) ?: Float.NaN))
             }
         }
+        buildOverview()
         if (keep) applyArchiveViewport(archiveStartMs, archiveWindowMs)
         else applyArchiveViewport(0L, archiveSpanMs)
         invalidate()
@@ -266,6 +361,35 @@ class TimeSeriesChartView @JvmOverloads constructor(
         }
         setArchiveViewport(t - archiveWindowMs / 2L, archiveWindowMs)
     }
+
+    /** Ventana visible actual (inicio y duración en ms), o null si la gráfica no es de archivo. */
+    fun archiveViewport(): Pair<Long, Long>? =
+        if (archiveMode) archiveStartMs to archiveWindowMs else null
+
+    /** Fija una ventana concreta; se usa al sincronizar la vista ampliada con la tarjeta. */
+    fun setArchiveViewportWindow(startMs: Long, spanMs: Long) {
+        if (archiveMode) setArchiveViewport(startMs, spanMs)
+    }
+
+    /** Ajusta la ventana visible a una duración concreta, centrada en el cursor o en la vista actual. */
+    fun setArchiveWindow(spanMs: Long) {
+        if (!archiveMode) return
+        if (spanMs >= archiveSpanMs) {
+            resetArchiveZoom()
+            return
+        }
+        val span = spanMs.coerceAtLeast(minWindowMs())
+        val cursor = cursorTimeMs
+        val center = if (cursor != null && cursor >= archiveStartMs && cursor <= archiveStartMs + archiveWindowMs) {
+            cursor
+        } else {
+            archiveStartMs + archiveWindowMs / 2L
+        }
+        setArchiveViewport(center - span / 2L, span)
+    }
+
+    /** Duración de la ventana visible en ms; 0 si la gráfica no es de archivo. */
+    fun currentWindowSpanMs(): Long = if (archiveMode) archiveWindowMs else 0L
 
     /**
      * Valor(es) de cada serie en `timeMs`, interpolando entre las muestras contiguas.
@@ -322,6 +446,45 @@ class TimeSeriesChartView @JvmOverloads constructor(
         return WindowStats(from, to, lo, hi, (sum / count).toFloat(), count)
     }
 
+    /** Calcula la silueta simplificada de toda la sesión para el mini-mapa inferior. */
+    private fun buildOverview() {
+        val buffer = samples.firstOrNull()
+        if (buffer == null || buffer.isEmpty()) {
+            overviewTimesMs = LongArray(0)
+            overviewValues = FloatArray(0)
+            return
+        }
+        val buckets = min(buffer.size, OVERVIEW_BUCKETS)
+        val times = LongArray(buckets)
+        val values = FloatArray(buckets)
+        var index = 0
+        var low = Float.POSITIVE_INFINITY
+        var high = Float.NEGATIVE_INFINITY
+        for (b in 0 until buckets) {
+            val target = (archiveSpanMs.toDouble() * (b + 0.5) / buckets).toLong()
+            while (index + 1 < buffer.size &&
+                abs(buffer[index + 1].timeMs - target) <= abs(buffer[index].timeMs - target)) {
+                index++
+            }
+            times[b] = buffer[index].timeMs
+            val value = buffer[index].value
+            values[b] = value
+            if (value.isFinite()) {
+                low = min(low, value)
+                high = max(high, value)
+            }
+        }
+        overviewTimesMs = times
+        overviewValues = values
+        if (low <= high) {
+            overviewLow = low
+            overviewHigh = high
+        } else {
+            overviewLow = 0f
+            overviewHigh = 1f
+        }
+    }
+
     private fun minWindowMs(): Long = min(MIN_ARCHIVE_WINDOW_MS, archiveSpanMs)
 
     private fun setArchiveViewport(startMs: Long, spanMs: Long) {
@@ -353,6 +516,15 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 downY = event.y
                 dragMoved = false
                 multiTouch = false
+                overviewDrag = false
+                if (event.x >= plotLeft() && event.x <= plotRight() && event.y >= overviewTop() - 4f * density) {
+                    overviewDrag = true
+                    cursorDrag = false
+                    dragActive = false
+                    moveOverviewViewport(event.x)
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
                 cursorDrag = isNearCursor(event.x, event.y)
                 dragActive = event.pointerCount == 1 && !cursorDrag
                 dragLastX = event.x
@@ -363,9 +535,14 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 multiTouch = true
                 cursorDrag = false
                 dragActive = false
+                overviewDrag = false
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                if (overviewDrag) {
+                    if (event.pointerCount == 1) moveOverviewViewport(event.x)
+                    return true
+                }
                 if (event.pointerCount == 1) {
                     if (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop) dragMoved = true
                     if (cursorDrag) {
@@ -386,9 +563,28 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                if (!dragMoved && !cursorDrag && !multiTouch && event.pointerCount == 1) {
+                if (overviewDrag) {
+                    overviewDrag = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+                if (!dragMoved && !multiTouch && event.pointerCount == 1) {
                     val x = event.x
-                    if (x >= plotLeft() && x <= plotRight()) cursorTimeMs = archiveTimeAtX(x)
+                    val y = event.y
+                    val inPlot = x >= plotLeft() && x <= plotRight() && y >= plotTop() && y <= plotBottom()
+                    val now = SystemClock.uptimeMillis()
+                    val doubleTap = inPlot && now - lastTapTime <= android.view.ViewConfiguration.getDoubleTapTimeout() &&
+                        abs(x - lastTapX) <= 48f * density && abs(y - lastTapY) <= 48f * density
+                    if (doubleTap) {
+                        lastTapTime = 0L
+                        resetArchiveZoom()
+                    } else if (inPlot) {
+                        // El segundo toque puede caer sobre el cursor recién colocado: también cuenta para el doble toque.
+                        if (!cursorDrag) cursorTimeMs = archiveTimeAtX(x)
+                        lastTapTime = now
+                        lastTapX = x
+                        lastTapY = y
+                    }
                 }
                 cursorDrag = false
                 dragActive = false
@@ -396,6 +592,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                overviewDrag = false
                 cursorDrag = false
                 dragActive = false
                 parent?.requestDisallowInterceptTouchEvent(false)
@@ -407,13 +604,27 @@ class TimeSeriesChartView @JvmOverloads constructor(
 
     private fun plotLeft(): Float = PLOT_LEFT_DP * density
 
-    private fun plotRight(): Float = width - PLOT_RIGHT_DP * density
+    private fun plotRight(): Float =
+        width - (if (dualAxis) DUAL_RIGHT_DP else PLOT_RIGHT_DP) * density
 
     private fun plotTop(): Float = PLOT_TOP_DP * density
 
     private fun plotBottom(): Float {
-        val labelSpace = if (archiveMode) xAxisTextPaint.textSize + 7f * density else 0f
-        return height - PLOT_BOTTOM_DP * density - labelSpace
+        if (!archiveMode) return height - PLOT_BOTTOM_DP * density
+        val labelSpace = xAxisTextPaint.textSize + 7f * density
+        val overviewSpace = OVERVIEW_HEIGHT_DP * density + 8f * density
+        return height - PLOT_BOTTOM_DP * density - labelSpace - overviewSpace
+    }
+
+    private fun overviewTop(): Float = height - 4f * density - OVERVIEW_HEIGHT_DP * density
+
+    private fun moveOverviewViewport(x: Float) {
+        val left = plotLeft()
+        val right = plotRight()
+        if (right <= left) return
+        val ratio = ((x - left) / (right - left)).coerceIn(0f, 1f)
+        val center = (archiveSpanMs * ratio).toLong()
+        setArchiveViewport(center - archiveWindowMs / 2L, archiveWindowMs)
     }
 
     private fun archiveTimeAtX(x: Float): Long {
@@ -431,7 +642,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
         val right = plotRight()
         if (right <= left) return false
         val cursorX = left + ((time - archiveStartMs).toFloat() / archiveWindowMs) * (right - left)
-        return y >= plotTop() && y <= height && abs(x - cursorX) <= 22f * density
+        return y >= plotTop() && y <= plotBottom() && abs(x - cursorX) <= 22f * density
     }
 
     /** Vacía todo el historial de la gráfica. */
@@ -464,26 +675,70 @@ class TimeSeriesChartView @JvmOverloads constructor(
         val windowMs = if (archiveMode) archiveWindowMs else windowSeconds * 1000L
         val start = if (archiveMode) archiveStartMs else now - windowMs
 
-        // Calcula el rango vertical con las muestras visibles.
+        // Calcula el rango vertical con las muestras visibles (y el secundario si hay doble eje).
         var lo = Float.POSITIVE_INFINITY
         var hi = Float.NEGATIVE_INFINITY
         var hasAny = false
-        samples.forEach { buffer ->
+        var lo2 = Float.POSITIVE_INFINITY
+        var hi2 = Float.NEGATIVE_INFINITY
+        var hasAny2 = false
+        samples.forEachIndexed { index, buffer ->
+            val secondary = dualAxis && index > 0
             for (sample in buffer) {
                 if (sample.timeMs >= start && sample.timeMs <= start + windowMs && !sample.value.isNaN() && sample.value.isFinite()) {
-                    lo = min(lo, sample.value)
-                    hi = max(hi, sample.value)
-                    hasAny = true
+                    if (secondary) {
+                        lo2 = min(lo2, sample.value)
+                        hi2 = max(hi2, sample.value)
+                        hasAny2 = true
+                    } else {
+                        lo = min(lo, sample.value)
+                        hi = max(hi, sample.value)
+                        hasAny = true
+                    }
                 }
             }
         }
+        val reference = referenceLine
+        if (reference != null && reference.value.isFinite() && reference.value > hi) hi = reference.value
         val range = computeRange(lo, hi, hasAny)
         val minV = range.first
         val maxV = range.second
         val spanV = (maxV - minV).coerceAtLeast(0.0001f)
+        // El eje derecho siempre parte de cero (p. ej. velocidad en km/h).
+        val secMinV = 0f
+        val secMaxV = if (hasAny2) max(hi2 * 1.12f, 1f) else 1f
+        val secSpanV = (secMaxV - secMinV).coerceAtLeast(0.0001f)
 
         fun xOf(timeMs: Long): Float = left + ((timeMs - start).toFloat() / windowMs) * plotWidth
         fun yOf(value: Float): Float = bottom - ((value - minV) / spanV).coerceIn(0f, 1f) * plotHeight
+        fun yOfSeries(index: Int, value: Float): Float =
+            if (dualAxis && index > 0) {
+                bottom - ((value - secMinV) / secSpanV).coerceIn(0f, 1f) * plotHeight
+            } else {
+                yOf(value)
+            }
+
+        // Sombreado de curvas detectadas: verde a la derecha, rojo a la izquierda.
+        if (archiveMode && curveSpans.isNotEmpty()) {
+            for (span in curveSpans) {
+                if (span.endMs < start || span.startMs > start + windowMs) continue
+                val from = xOf(span.startMs).coerceIn(left, right)
+                val to = xOf(span.endMs).coerceIn(left, right)
+                // Las curvas cortas se ensanchan hasta un mínimo visible para que no las tape el marcador.
+                val center = (from + to) / 2f
+                val half = ((to - from) / 2f).coerceAtLeast(2f * density)
+                curvePaint.color = if (span.direction >= 0) Color.rgb(190, 245, 75) else Color.rgb(229, 94, 82)
+                curvePaint.alpha = 46
+                canvas.drawRect(center - half, top, center + half, bottom, curvePaint)
+            }
+            curvePaint.alpha = 255
+        }
+
+        // Línea de referencia opcional (límite de velocidad).
+        if (reference != null && reference.value.isFinite()) {
+            referencePaint.color = reference.color
+            canvas.drawLine(left, yOf(reference.value), right, yOf(reference.value), referencePaint)
+        }
 
         // Etiquetas del eje Y (máximo, medio y mínimo).
         val textSize = axisTextPaint.textSize
@@ -501,6 +756,22 @@ class TimeSeriesChartView @JvmOverloads constructor(
         canvas.drawText(formatValue((minV + maxV) / 2f), 0f, (top + bottom) / 2f + textSize / 3f, axisTextPaint)
         canvas.drawText(formatValue(minV), 0f, bottom, axisTextPaint)
 
+        // Eje derecho para la serie secundaria (doble eje).
+        if (dualAxis && series.size > 1) {
+            rightAxisTextPaint.color = series[1].color
+            val rightX = right + 4f * density
+            val decimalsRight = secondaryDecimals
+            fun rightLabel(value: Float): String = String.format(Locale.US, "%.${decimalsRight}f", value)
+            canvas.drawText(rightLabel(secMaxV), rightX, top + textSize, rightAxisTextPaint)
+            canvas.drawText(
+                rightLabel((secMinV + secMaxV) / 2f),
+                rightX,
+                (top + bottom) / 2f + textSize / 3f,
+                rightAxisTextPaint
+            )
+            canvas.drawText(rightLabel(secMinV), rightX, bottom, rightAxisTextPaint)
+        }
+
         // Etiquetas del eje X: tiempo de sesión (solo en gráficas de archivo).
         if (archiveMode) {
             val labelY = bottom + 4f * density + xAxisTextPaint.textSize
@@ -512,7 +783,8 @@ class TimeSeriesChartView @JvmOverloads constructor(
                     4 -> Paint.Align.RIGHT
                     else -> Paint.Align.CENTER
                 }
-                canvas.drawText(formatAxisTime(timeMs), x, labelY, xAxisTextPaint)
+                val label = if (distanceAxis) formatDistanceAxis(timeMs) else formatAxisTime(timeMs)
+                canvas.drawText(label, x, labelY, xAxisTextPaint)
             }
             xAxisTextPaint.textAlign = Paint.Align.LEFT
         }
@@ -533,16 +805,24 @@ class TimeSeriesChartView @JvmOverloads constructor(
                     break
                 }
             }
+            val endMs = start + windowMs
+            val selectedMarkers = ArrayList<Marker>()
+            val otherMarkers = ArrayList<Marker>()
             for (marker in markers) {
-                if (marker.timeMs < start || marker.timeMs > start + windowMs) continue
-                val x = xOf(marker.timeMs)
-                val selected = highlight != null && abs(marker.timeMs - highlight) <= HIGHLIGHT_TOLERANCE_MS
-                markerPaint.color = if (selected) Color.rgb(244, 247, 245) else marker.color
-                markerPaint.alpha = if (highlight == null) 140 else if (selected) 235 else 45
-                markerPaint.strokeWidth = (if (selected) 2f else 1f) * density
+                if (marker.timeMs < start || marker.timeMs > endMs) continue
+                if (highlight != null && abs(marker.timeMs - highlight) <= HIGHLIGHT_TOLERANCE_MS) {
+                    selectedMarkers.add(marker)
+                } else {
+                    otherMarkers.add(marker)
+                }
+            }
+            fun drawEventFlag(x: Float, color: Int, flagSelected: Boolean) {
+                markerPaint.color = if (flagSelected) Color.rgb(244, 247, 245) else color
+                markerPaint.alpha = if (flagSelected) 235 else if (highlight == null) 140 else 45
+                markerPaint.strokeWidth = (if (flagSelected) 2f else 1f) * density
                 canvas.drawLine(x, top, x, bottom, markerPaint)
-                flagPaint.color = if (selected) Color.rgb(244, 247, 245) else marker.color
-                flagPaint.alpha = if (highlight == null) 170 else if (selected) 255 else 70
+                flagPaint.color = if (flagSelected) Color.rgb(244, 247, 245) else color
+                flagPaint.alpha = if (flagSelected) 255 else if (highlight == null) 170 else 70
                 path.reset()
                 path.moveTo(x, top)
                 path.lineTo(x + FLAG_WIDTH_DP * density, top)
@@ -550,60 +830,122 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 path.close()
                 canvas.drawPath(path, flagPaint)
             }
+            // Agrupa los marcadores no seleccionados que caen a menos de CLUSTER_GAP_DP píxeles.
+            val clusterGap = CLUSTER_GAP_DP * density
+            val clusterAlpha = if (highlight == null) 1f else 0.35f
+            var i = 0
+            while (i < otherMarkers.size) {
+                val firstX = xOf(otherMarkers[i].timeMs)
+                var lastX = firstX
+                var j = i + 1
+                while (j < otherMarkers.size) {
+                    val nextX = xOf(otherMarkers[j].timeMs)
+                    if (nextX - lastX <= clusterGap) {
+                        lastX = nextX
+                        j++
+                    } else {
+                        break
+                    }
+                }
+                val count = j - i
+                if (count == 1) {
+                    drawEventFlag(firstX, otherMarkers[i].color, false)
+                } else {
+                    val color = otherMarkers[i].color
+                    val centerX = (firstX + lastX) / 2f
+                    markerPaint.color = color
+                    markerPaint.alpha = (95 * clusterAlpha).toInt()
+                    markerPaint.strokeWidth = 1f * density
+                    canvas.drawLine(centerX, top, centerX, bottom, markerPaint)
+                    val label = count.toString()
+                    val textWidth = clusterTextPaint.measureText(label)
+                    val badgeWidth = max(FLAG_WIDTH_DP * density, textWidth + 5f * density)
+                    val badgeHeight = 12f * density
+                    val badgeLeft = (centerX - badgeWidth / 2f).coerceIn(left, (right - badgeWidth).coerceAtLeast(left))
+                    clusterBadgePaint.color = color
+                    clusterBadgePaint.alpha = (235 * clusterAlpha).toInt()
+                    canvas.drawRoundRect(
+                        badgeLeft, top, badgeLeft + badgeWidth, top + badgeHeight,
+                        3f * density, 3f * density, clusterBadgePaint
+                    )
+                    clusterTextPaint.color = Color.rgb(10, 14, 18)
+                    clusterTextPaint.alpha = (255 * clusterAlpha).toInt()
+                    canvas.drawText(
+                        label,
+                        badgeLeft + (badgeWidth - textWidth) / 2f,
+                        top + badgeHeight - 3f * density,
+                        clusterTextPaint
+                    )
+                }
+                i = j
+            }
+            // El evento seleccionado se dibuja siempre por encima y sin agrupar.
+            for (marker in selectedMarkers) {
+                drawEventFlag(xOf(marker.timeMs), marker.color, true)
+            }
             markerPaint.alpha = 255
             flagPaint.alpha = 255
+            clusterBadgePaint.alpha = 255
+            clusterTextPaint.alpha = 255
         }
 
-        // Traza cada serie, rompiendo la línea en NaN o en huecos largos.
-        // Cada tramo se dibuja al cerrarse para no perder lo trazado si la serie termina en huecos.
+        // Traza cada serie con decimación min/max por columna de píxel cuando hay muchas muestras.
         for (index in series.indices) {
-            val buffer = samples[index]
             val color = series[index].color
             linePaint.color = color
             dotPaint.color = color
-            path.reset()
-            var open = false
-            var segmentLines = false
-            var lastTime = 0L
-            var lastX = 0f
-            var lastY = 0f
-            for (sample in buffer) {
-                if (sample.timeMs < start) continue
-                if (sample.timeMs > start + windowMs) break
-                if (!sample.value.isFinite()) {
-                    if (open) {
-                        if (segmentLines) canvas.drawPath(path, linePaint)
-                        else canvas.drawCircle(lastX, lastY, 2f * density, dotPaint)
-                        path.reset()
-                        open = false
-                        segmentLines = false
-                    }
-                    continue
-                }
-                val x = left + ((sample.timeMs - start).toFloat() / windowMs) * (right - left)
-                val y = bottom - ((sample.value - minV) / spanV).coerceIn(0f, 1f) * (bottom - top)
-                if (!open || sample.timeMs - lastTime > MAX_GAP_MS) {
-                    if (open) {
-                        if (segmentLines) canvas.drawPath(path, linePaint)
-                        else canvas.drawCircle(lastX, lastY, 2f * density, dotPaint)
-                        path.reset()
-                    }
-                    path.moveTo(x, y)
-                    open = true
-                    segmentLines = false
-                } else {
-                    path.lineTo(x, y)
-                    segmentLines = true
-                }
-                lastTime = sample.timeMs
-                lastX = x
-                lastY = y
-            }
-            if (open) {
-                if (segmentLines) canvas.drawPath(path, linePaint)
-                else canvas.drawCircle(lastX, lastY, 2f * density, dotPaint)
+            val seriesMin = if (dualAxis && index > 0) secMinV else minV
+            val seriesSpan = if (dualAxis && index > 0) secSpanV else spanV
+            drawSeries(
+                canvas,
+                samples[index],
+                start,
+                windowMs,
+                left,
+                top,
+                bottom,
+                seriesMin,
+                seriesSpan,
+                plotWidth,
+                plotHeight
+            )
+        }
+
+        // Marcas de acelerada (triángulo hacia arriba) y frenada (hacia abajo) al pie de la gráfica.
+        if (archiveMode && speedMarks.isNotEmpty()) {
+            val halfBase = 4f * density
+            val markHeight = 8f * density
+            for (mark in speedMarks) {
+                if (mark.timeMs < start || mark.timeMs > start + windowMs) continue
+                val x = xOf(mark.timeMs)
+                speedMarkPaint.color = if (mark.braking) Color.rgb(229, 94, 82) else Color.rgb(190, 245, 75)
+                speedMarkPaint.alpha = 225
                 path.reset()
+                if (mark.braking) {
+                    path.moveTo(x - halfBase, bottom - markHeight)
+                    path.lineTo(x + halfBase, bottom - markHeight)
+                    path.lineTo(x, bottom - 1f * density)
+                } else {
+                    path.moveTo(x - halfBase, bottom - 1f * density)
+                    path.lineTo(x + halfBase, bottom - 1f * density)
+                    path.lineTo(x, bottom - markHeight)
+                }
+                path.close()
+                canvas.drawPath(path, speedMarkPaint)
             }
+            speedMarkPaint.alpha = 255
+        }
+
+        // Etiqueta del límite por encima de trazas y marcadores para que quede legible.
+        if (reference != null && reference.value.isFinite()) {
+            val refY = yOf(reference.value)
+            referenceTextPaint.color = reference.color
+            canvas.drawText(
+                reference.label,
+                left + 4f * density,
+                (refY - 4f * density).coerceAtLeast(top + referenceTextPaint.textSize),
+                referenceTextPaint
+            )
         }
 
         // Cursor de lectura por encima de las trazas.
@@ -615,7 +957,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
             for (index in series.indices) {
                 val value = values.getOrNull(index) ?: Float.NaN
                 if (!value.isFinite()) continue
-                val y = yOf(value)
+                val y = yOfSeries(index, value)
                 dotPaint.color = Color.rgb(244, 247, 245)
                 canvas.drawCircle(x, y, 4f * density, dotPaint)
                 dotPaint.color = series[index].color
@@ -631,6 +973,211 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 emptyTextPaint
             )
         }
+
+        if (archiveMode) drawOverview(canvas, left, right)
+    }
+
+    /**
+     * Dibuja una serie en la ventana visible. Si hay más del doble de muestras que de píxeles,
+     * resume cada columna en sus valores mínimo y máximo para no perder picos y aligerar el trazado.
+     */
+    private fun drawSeries(
+        canvas: Canvas,
+        buffer: ArrayDeque<Sample>,
+        startMs: Long,
+        windowMs: Long,
+        left: Float,
+        top: Float,
+        bottom: Float,
+        minV: Float,
+        spanV: Float,
+        plotWidth: Float,
+        plotHeight: Float
+    ) {
+        val n = buffer.size
+        if (n == 0 || windowMs <= 0L) return
+        val endMs = startMs + windowMs
+        val first = lowerBound(buffer, startMs)
+        val lastExclusive = upperBound(buffer, endMs)
+        val count = lastExclusive - first
+        if (count <= 0) return
+        path.reset()
+        var open = false
+        var segmentLines = false
+        var lastTime = 0L
+        var lastX = 0f
+        var lastY = 0f
+        fun xOf(timeMs: Long): Float = left + ((timeMs - startMs).toFloat() / windowMs) * plotWidth
+        fun yOf(value: Float): Float = bottom - ((value - minV) / spanV).coerceIn(0f, 1f) * plotHeight
+        fun closeSegment() {
+            if (!open) return
+            if (segmentLines) canvas.drawPath(path, linePaint)
+            else canvas.drawCircle(lastX, lastY, 2f * density, dotPaint)
+            path.reset()
+            open = false
+            segmentLines = false
+        }
+        fun emit(timeMs: Long, value: Float, checkGap: Boolean) {
+            val x = xOf(timeMs)
+            val y = yOf(value)
+            if (!open || (checkGap && timeMs - lastTime > MAX_GAP_MS)) {
+                closeSegment()
+                path.moveTo(x, y)
+                open = true
+                segmentLines = false
+            } else {
+                path.lineTo(x, y)
+                segmentLines = true
+            }
+            lastTime = timeMs
+            lastX = x
+            lastY = y
+        }
+        val bucketCount = plotWidth.toInt().coerceAtLeast(1)
+        if (count <= bucketCount * 2) {
+            for (i in first until lastExclusive) {
+                val sample = buffer[i]
+                if (!sample.value.isFinite()) {
+                    closeSegment()
+                    continue
+                }
+                emit(sample.timeMs, sample.value, true)
+            }
+            closeSegment()
+            return
+        }
+        // Decimación min/max por columna de píxel.
+        var bucket = -1
+        var hasData = false
+        var minValue = Float.POSITIVE_INFINITY
+        var maxValue = Float.NEGATIVE_INFINITY
+        var minTime = 0L
+        var maxTime = 0L
+        fun flushBucket() {
+            if (bucket < 0) return
+            if (!hasData) {
+                closeSegment()
+                return
+            }
+            if (minTime <= maxTime) {
+                emit(minTime, minValue, false)
+                if (maxTime != minTime && maxValue != minValue) emit(maxTime, maxValue, false)
+            } else {
+                emit(maxTime, maxValue, false)
+                if (minTime != maxTime && minValue != maxValue) emit(minTime, minValue, false)
+            }
+            hasData = false
+        }
+        var previousSampleTime = Long.MIN_VALUE
+        for (i in first until lastExclusive) {
+            val sample = buffer[i]
+            // Los huecos reales se detectan sobre las muestras originales, no sobre los puntos reducidos.
+            if (previousSampleTime != Long.MIN_VALUE && sample.timeMs - previousSampleTime > MAX_GAP_MS) {
+                flushBucket()
+                closeSegment()
+                bucket = -1
+                hasData = false
+            }
+            previousSampleTime = sample.timeMs
+            val sampleBucket = (((sample.timeMs - startMs).toDouble() / windowMs) * bucketCount)
+                .toInt().coerceIn(0, bucketCount - 1)
+            if (sampleBucket != bucket) {
+                flushBucket()
+                bucket = sampleBucket
+                hasData = false
+                minValue = Float.POSITIVE_INFINITY
+                maxValue = Float.NEGATIVE_INFINITY
+            }
+            val value = sample.value
+            if (!value.isFinite()) continue
+            if (!hasData) {
+                hasData = true
+                minValue = value
+                maxValue = value
+                minTime = sample.timeMs
+                maxTime = sample.timeMs
+            } else {
+                if (value < minValue) {
+                    minValue = value
+                    minTime = sample.timeMs
+                }
+                if (value > maxValue) {
+                    maxValue = value
+                    maxTime = sample.timeMs
+                }
+            }
+        }
+        flushBucket()
+        closeSegment()
+    }
+
+    private fun lowerBound(buffer: ArrayDeque<Sample>, timeMs: Long): Int {
+        var lo = 0
+        var hi = buffer.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (buffer[mid].timeMs < timeMs) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    private fun upperBound(buffer: ArrayDeque<Sample>, timeMs: Long): Int {
+        var lo = 0
+        var hi = buffer.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (buffer[mid].timeMs <= timeMs) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    /** Dibuja el mini-mapa de toda la sesión con el recuadro de la ventana visible. */
+    private fun drawOverview(canvas: Canvas, left: Float, right: Float) {
+        val top = overviewTop()
+        val bottom = height - 4f * density
+        if (bottom <= top || right <= left) return
+        overviewBgPaint.color = Color.rgb(17, 23, 29)
+        canvas.drawRoundRect(left, top, right, bottom, 4f * density, 4f * density, overviewBgPaint)
+        val times = overviewTimesMs
+        val values = overviewValues
+        if (times.isNotEmpty() && values.size == times.size && archiveSpanMs > 0L) {
+            val spanV = (overviewHigh - overviewLow).coerceAtLeast(0.0001f)
+            val pad = 3f * density
+            val drawBottom = bottom - pad
+            val drawHeight = ((bottom - pad) - (top + pad)).coerceAtLeast(1f)
+            overviewPath.reset()
+            var started = false
+            for (i in times.indices) {
+                val value = values[i]
+                if (!value.isFinite()) {
+                    started = false
+                    continue
+                }
+                val x = left + (times[i].toFloat() / archiveSpanMs) * (right - left)
+                val y = drawBottom - ((value - overviewLow) / spanV).coerceIn(0f, 1f) * drawHeight
+                if (!started) {
+                    overviewPath.moveTo(x, y)
+                    started = true
+                } else {
+                    overviewPath.lineTo(x, y)
+                }
+            }
+            overviewPaint.color = Color.rgb(151, 164, 174)
+            overviewPaint.alpha = 170
+            canvas.drawPath(overviewPath, overviewPaint)
+            overviewPaint.alpha = 255
+        }
+        val span = archiveSpanMs.coerceAtLeast(1L)
+        val from = (archiveStartMs.toFloat() / span).coerceIn(0f, 1f)
+        val to = ((archiveStartMs + archiveWindowMs).toFloat() / span).coerceIn(0f, 1f)
+        val viewLeft = left + from * (right - left)
+        val viewRight = (left + to * (right - left))
+            .coerceAtLeast(viewLeft + 2f * density)
+            .coerceAtMost(right)
+        overviewWindowPaint.color = Color.argb(46, 190, 245, 75)
+        canvas.drawRect(viewLeft, top, viewRight, bottom, overviewWindowPaint)
+        overviewFramePaint.color = Color.rgb(190, 245, 75)
+        canvas.drawRect(viewLeft, top, viewRight, bottom, overviewFramePaint)
     }
 
     private fun computeRange(lo: Float, hi: Float, hasAny: Boolean): Pair<Float, Float> {
@@ -677,6 +1224,10 @@ class TimeSeriesChartView @JvmOverloads constructor(
         return String.format(Locale.US, "%d:%02d", totalSeconds / 60L, totalSeconds % 60L)
     }
 
+    private fun formatDistanceAxis(meters: Long): String =
+        if (meters >= 1000L) String.format(Locale.US, "%.1f km", meters / 1000f)
+        else String.format(Locale.US, "%d m", meters)
+
     override fun onDetachedFromWindow() {
         samples.forEach { it.clear() }
         super.onDetachedFromWindow()
@@ -694,5 +1245,9 @@ class TimeSeriesChartView @JvmOverloads constructor(
         private const val PLOT_BOTTOM_DP = 8f
         private const val FLAG_WIDTH_DP = 6f
         private const val FLAG_HEIGHT_DP = 7f
+        private const val OVERVIEW_HEIGHT_DP = 18f
+        private const val OVERVIEW_BUCKETS = 480
+        private const val DUAL_RIGHT_DP = 30f
+        private const val CLUSTER_GAP_DP = 9f
     }
 }
