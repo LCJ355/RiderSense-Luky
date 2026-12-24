@@ -333,6 +333,13 @@ class MainActivity : Activity() {
     private var analysisChartIndex = 0
     private var analysisHighlightMs: Long? = null
     private var analysisChartsCard: LinearLayout? = null
+    private val analysisEventRows = mutableListOf<Pair<AnalysisEvent, LinearLayout>>()
+    private var analysisCursorReadout: TextView? = null
+    private var analysisStatsTitle: TextView? = null
+    private val analysisWindowStatValues = mutableListOf<TextView>()
+    private val analysisGlobalStatValues = mutableListOf<TextView>()
+    private var analysisEventsToggle: TextView? = null
+    private var analysisShowMarkers = true
     private var comparisonContainer: LinearLayout? = null
     // Barra inferior
     private lateinit var bottomDock: LinearLayout
@@ -3899,6 +3906,13 @@ class MainActivity : Activity() {
         analysisChartView = null
         analysisChartChips.clear()
         analysisChartsCard = null
+        analysisEventRows.clear()
+        analysisCursorReadout = null
+        analysisStatsTitle = null
+        analysisWindowStatValues.clear()
+        analysisGlobalStatValues.clear()
+        analysisEventsToggle = null
+        analysisShowMarkers = true
         comparisonContainer = null
         analysisContent.removeAllViews()
         analysisContent.addView(analysisHeader(formatRideName(file)))
@@ -4100,6 +4114,7 @@ class MainActivity : Activity() {
                 }
             )
         } else {
+            analysisEventRows.clear()
             result.events.forEach { event ->
                 val eventRow = row().apply {
                     gravity = Gravity.CENTER_VERTICAL
@@ -4109,6 +4124,7 @@ class MainActivity : Activity() {
                     contentDescription = "${event.label}: ${event.detail}. Resaltar en la gráfica"
                     setOnClickListener { highlightEvent(event) }
                 }
+                analysisEventRows.add(event to eventRow)
                 eventRow.addView(
                     View(this).apply { background = circle(blockColor(event.block)) },
                     LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(10) }
@@ -4151,7 +4167,8 @@ class MainActivity : Activity() {
         val chartsCard = card().apply { setPadding(dp(16), dp(14), dp(14), dp(14)) }
         chartsCard.addView(
             text(
-                "Toca un evento de la lista para resaltarlo en la gráfica. Las líneas verticales marcan eventos detectados.",
+                "Toca la gráfica para colocar el cursor y leer el valor en ese instante; arrástralo para moverlo. " +
+                    "Arrastra fuera del cursor para desplazarte y usa pinza o botones para el zoom.",
                 10, muted
             ).apply { setLineSpacing(dp(2).toFloat(), 1f) }
         )
@@ -4186,36 +4203,134 @@ class MainActivity : Activity() {
         )
         val chart = TimeSeriesChartView(this)
         analysisChartView = chart
+        chart.onViewportChanged = { updateAnalysisChartReadout() }
+        chart.onCursorChanged = { updateAnalysisCursorSelection() }
 
-        val zoomRow = row().apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        fun chartToolButton(label: String, description: String, onClick: () -> Unit): TextView =
+            text(label, 10, lime, true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = pressable(Color.rgb(19, 25, 31), 10, strokeColor = Color.rgb(62, 76, 88))
+                isClickable = true
+                contentDescription = description
+                setOnClickListener { onClick() }
+            }
+        val toolsRow = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(4), 0, dp(6))
         }
-        fun zoomButton(label: String, onClick: () -> Unit): TextView = text(label, 10, lime, true).apply {
+        toolsRow.addView(
+            chartToolButton("‹", "Evento anterior") { jumpAnalysisEvent(-1) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(4)
+            }
+        )
+        toolsRow.addView(
+            chartToolButton("›", "Evento siguiente") { jumpAnalysisEvent(1) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            }
+        )
+        val eventsToggle = text("Eventos", 10, lime, true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = pressable(Color.rgb(19, 25, 31), 10, strokeColor = Color.rgb(62, 76, 88))
             isClickable = true
-            setOnClickListener { onClick(); refreshAnalysisChart() }
+            contentDescription = "Mostrar u ocultar las marcas de eventos"
+            setOnClickListener {
+                analysisShowMarkers = !analysisShowMarkers
+                styleAnalysisEventsToggle()
+                chart.showMarkers = analysisShowMarkers
+            }
         }
-        zoomRow.addView(zoomButton("−") { chart.zoomArchiveOut() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
-        zoomRow.addView(zoomButton("100%") { chart.resetArchiveZoom() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
-        zoomRow.addView(zoomButton("+") { chart.zoomArchiveIn() })
-        chartsCard.addView(zoomRow)
+        analysisEventsToggle = eventsToggle
+        toolsRow.addView(eventsToggle)
+        toolsRow.addView(View(this), LinearLayout.LayoutParams(0, dp(1), 1f))
+        toolsRow.addView(
+            chartToolButton("−", "Alejar") { chart.zoomArchiveOut() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(4)
+            }
+        )
+        toolsRow.addView(
+            chartToolButton("100%", "Ver la ruta completa") { chart.resetArchiveZoom() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(4)
+            }
+        )
+        toolsRow.addView(chartToolButton("+", "Acercar") { chart.zoomArchiveIn() })
+        chartsCard.addView(toolsRow)
+        styleAnalysisEventsToggle()
 
-        chartsCard.addView(chart, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200)))
+        chartsCard.addView(
+            chart,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(216))
+        )
+
+        val cursorReadout = text("Toca la gráfica para leer el valor en un punto.", 11, muted).apply {
+            setPadding(dp(2), dp(10), 0, 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            fontFeatureSettings = "tnum"
+        }
+        analysisCursorReadout = cursorReadout
+        chartsCard.addView(cursorReadout)
+
+        val statsTitle = text("", 9, muted, true).apply {
+            setPadding(dp(2), dp(10), 0, 0)
+            letterSpacing = 0.08f
+        }
+        analysisStatsTitle = statsTitle
+        chartsCard.addView(statsTitle)
+
+        val statsTable = column()
+        analysisWindowStatValues.clear()
+        analysisGlobalStatValues.clear()
+        val statsHeader = row().apply { gravity = Gravity.CENTER_VERTICAL }
+        statsHeader.addView(View(this), LinearLayout.LayoutParams(dp(54), dp(1)))
+        statsHeader.addView(
+            text("VENTANA", 9, muted, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        statsHeader.addView(
+            text("RUTA COMPLETA", 9, muted, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        statsTable.addView(statsHeader)
+        listOf("MÍN", "MEDIA", "MÁX").forEach { metric ->
+            val statRow = row().apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, 0)
+            }
+            statRow.addView(
+                text(metric, 9, muted, true),
+                LinearLayout.LayoutParams(dp(54), ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            val windowValue = text("—", 11, ink, true).apply {
+                fontFeatureSettings = "tnum"
+            }
+            val globalValue = text("—", 11, secondary, true).apply {
+                fontFeatureSettings = "tnum"
+            }
+            analysisWindowStatValues.add(windowValue)
+            analysisGlobalStatValues.add(globalValue)
+            statRow.addView(windowValue, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            statRow.addView(globalValue, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            statsTable.addView(statRow)
+        }
+        chartsCard.addView(statsTable)
+
         val markerLegend = row().apply {
             setPadding(dp(2), dp(10), 0, 0)
             gravity = Gravity.CENTER_VERTICAL
         }
         listOf(
-            "Suavidad" to warning,
-            "Curvas" to violet,
-            "Ritmo" to cyan,
-            "Vibración" to danger
-        ).forEach { (label, color) ->
+            RideAnalyzer.BLOCK_SMOOTH to "Suavidad",
+            RideAnalyzer.BLOCK_CURVES to "Curvas",
+            RideAnalyzer.BLOCK_SPEED to "Ritmo",
+            RideAnalyzer.BLOCK_VIBRATION to "Vibración"
+        ).forEach { (block, label) ->
+            if (result.events.none { it.block == block }) return@forEach
             markerLegend.addView(
-                View(this).apply { background = circle(color) },
+                View(this).apply { background = circle(blockColor(block)) },
                 LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(5) }
             )
             markerLegend.addView(
@@ -4225,7 +4340,7 @@ class MainActivity : Activity() {
                 }
             )
         }
-        chartsCard.addView(markerLegend)
+        if (result.events.isNotEmpty()) chartsCard.addView(markerLegend)
         analysisChartsCard = chartsCard
         analysisContent.addView(chartsCard)
 
@@ -4309,18 +4424,176 @@ class MainActivity : Activity() {
                 decimals = 3, zeroBase = true, minSpan = 0.05f
             )
         }
-        val values = when (analysisChartIndex) {
-            0 -> data.roll
-            1 -> data.speed
-            2 -> data.lateral
-            else -> data.vibration
-        }
         val markers = result.events.map { TimeSeriesChartView.Marker(it.timeMs, blockColor(it.block)) }
-        chart.setArchivedData(data.timesMs, listOf(values), data.spanMs, markers)
+        chart.showMarkers = analysisShowMarkers
+        chart.setArchivedData(
+            data.timesMs,
+            listOf(analysisChartValues(data)),
+            data.spanMs,
+            markers,
+            keepViewport = true
+        )
         chart.highlightedMarkerMs = analysisHighlightMs
+        updateAnalysisChartReadout()
     }
 
-    /** Al tocar un evento se resalta su marca y se elige la gráfica más relacionada. */
+    private fun analysisChartValues(data: AnalysisCharts): FloatArray = when (analysisChartIndex) {
+        0 -> data.roll
+        1 -> data.speed
+        2 -> data.lateral
+        else -> data.vibration
+    }
+
+    /** Formatea un valor con la unidad de la gráfica activa. */
+    private fun formatAnalysisChartValue(index: Int, value: Float): String {
+        if (value.isNaN() || !value.isFinite()) return "—"
+        return when (index) {
+            0 -> String.format(Locale.getDefault(), "%.0f°", value)
+            1 -> String.format(Locale.getDefault(), "%.0f km/h", value)
+            2 -> String.format(Locale.getDefault(), "%.2f g", value)
+            else -> String.format(Locale.getDefault(), "%.3f g", value)
+        }
+    }
+
+    /** Etiqueta corta de la serie activa. */
+    private fun analysisChartLabel(index: Int): String = when (index) {
+        0 -> "Inclinación"
+        1 -> "Velocidad"
+        2 -> "A. lateral"
+        else -> "Vibración"
+    }
+
+    /** Actualiza el texto del cursor y las estadísticas de la ventana visible y de la ruta. */
+    private fun updateAnalysisChartReadout() {
+        val chart = analysisChartView ?: return
+        val result = analysisResult ?: return
+        val cursor = chart.cursorTimeMs
+        val readout = analysisCursorReadout
+        if (readout != null) {
+            if (cursor == null) {
+                readout.text = "Toca la gráfica para leer el valor en un punto."
+                readout.setTextColor(muted)
+            } else {
+                val value = chart.valuesAt(cursor).firstOrNull() ?: Float.NaN
+                val nearest = result.events.minByOrNull { abs(it.timeMs - cursor) }
+                    ?.takeIf { abs(it.timeMs - cursor) <= TimeSeriesChartView.HIGHLIGHT_TOLERANCE_MS }
+                val base = "${formatDuration(cursor)} · ${analysisChartLabel(analysisChartIndex)} " +
+                    formatAnalysisChartValue(analysisChartIndex, value)
+                readout.text = if (nearest != null) "$base · Evento: ${nearest.label}" else base
+                readout.setTextColor(ink)
+            }
+        }
+        val stats = chart.windowStats()
+        analysisStatsTitle?.text = if (stats == null) {
+            "ESTADÍSTICAS · Ventana visible sin datos"
+        } else {
+            "ESTADÍSTICAS · Ventana ${formatDuration(stats.startMs)}–${formatDuration(stats.endMs)}"
+        }
+        val windowValues = if (stats == null) listOf(Float.NaN, Float.NaN, Float.NaN)
+        else listOf(stats.minValue, stats.avgValue, stats.maxValue)
+        analysisWindowStatValues.forEachIndexed { index, view ->
+            view.text = formatAnalysisChartValue(
+                analysisChartIndex,
+                windowValues.getOrElse(index) { Float.NaN }
+            )
+        }
+        val values = analysisChartValues(result.charts)
+        var lo = Float.POSITIVE_INFINITY
+        var hi = Float.NEGATIVE_INFINITY
+        var sum = 0.0
+        var count = 0
+        for (value in values) {
+            if (!value.isFinite()) continue
+            lo = kotlin.math.min(lo, value)
+            hi = kotlin.math.max(hi, value)
+            sum += value
+            count++
+        }
+        val globalValues = if (count == 0) listOf(Float.NaN, Float.NaN, Float.NaN)
+        else listOf(lo, (sum / count).toFloat(), hi)
+        analysisGlobalStatValues.forEachIndexed { index, view ->
+            view.text = formatAnalysisChartValue(
+                analysisChartIndex,
+                globalValues.getOrElse(index) { Float.NaN }
+            )
+        }
+    }
+
+    /** Al mover el cursor sobre un evento, lo resalta también en la lista. */
+    private fun updateAnalysisCursorSelection() {
+        val result = analysisResult ?: return
+        val chart = analysisChartView ?: return
+        val cursor = chart.cursorTimeMs
+        val nearest = if (cursor != null) {
+            result.events.minByOrNull { abs(it.timeMs - cursor) }
+                ?.takeIf { abs(it.timeMs - cursor) <= TimeSeriesChartView.HIGHLIGHT_TOLERANCE_MS }
+        } else null
+        val previous = analysisHighlightMs
+        analysisHighlightMs = nearest?.timeMs
+        if (chart.highlightedMarkerMs != analysisHighlightMs) chart.highlightedMarkerMs = analysisHighlightMs
+        if (previous != analysisHighlightMs) updateAnalysisEventRowStyles()
+        updateAnalysisChartReadout()
+    }
+
+    /** Aplica el estilo de fila seleccionada a los eventos resaltados. */
+    private fun updateAnalysisEventRowStyles() {
+        val highlight = analysisHighlightMs
+        analysisEventRows.forEach { (event, row) ->
+            val selected = highlight != null && abs(event.timeMs - highlight) <= TimeSeriesChartView.HIGHLIGHT_TOLERANCE_MS
+            row.background = if (selected) {
+                pressable(Color.argb(40, 190, 245, 75), 10, Color.argb(120, 190, 245, 75))
+            } else {
+                pressable(Color.TRANSPARENT, 10)
+            }
+        }
+    }
+
+    private fun styleAnalysisEventsToggle() {
+        val toggle = analysisEventsToggle ?: return
+        toggle.background = if (analysisShowMarkers) {
+            pressable(Color.argb(42, 190, 245, 75), 100, Color.argb(120, 190, 245, 75))
+        } else {
+            pressable(Color.rgb(19, 25, 31), 10, strokeColor = Color.rgb(62, 76, 88))
+        }
+        toggle.setTextColor(if (analysisShowMarkers) lime else muted)
+    }
+
+    /** Salta al evento anterior o siguiente; da la vuelta al llegar a un extremo. */
+    private fun jumpAnalysisEvent(direction: Int) {
+        val result = analysisResult ?: return
+        val events = result.events
+        if (events.isEmpty()) {
+            toast("Esta ruta no tiene eventos detectados.")
+            return
+        }
+        val highlighted = analysisHighlightMs
+        val cursor = analysisChartView?.cursorTimeMs
+        val target = when {
+            highlighted != null -> {
+                val current = events.indexOfFirst {
+                    abs(it.timeMs - highlighted) <= TimeSeriesChartView.HIGHLIGHT_TOLERANCE_MS
+                }
+                if (current >= 0) {
+                    events[((current + direction) % events.size + events.size) % events.size]
+                } else if (direction > 0) {
+                    events.firstOrNull { it.timeMs > highlighted } ?: events.first()
+                } else {
+                    events.lastOrNull { it.timeMs < highlighted } ?: events.last()
+                }
+            }
+            cursor != null -> {
+                if (direction > 0) {
+                    events.firstOrNull { it.timeMs > cursor } ?: events.first()
+                } else {
+                    events.lastOrNull { it.timeMs < cursor } ?: events.last()
+                }
+            }
+            else -> if (direction > 0) events.first() else events.last()
+        }
+        highlightEvent(target)
+    }
+
+    /** Al tocar un evento se resalta su marca, se centra en la gráfica y se coloca el cursor. */
     private fun highlightEvent(event: AnalysisEvent) {
         analysisHighlightMs = event.timeMs
         analysisChartIndex = when (event.block) {
@@ -4330,7 +4603,14 @@ class MainActivity : Activity() {
             RideAnalyzer.BLOCK_VIBRATION -> 3
             else -> analysisChartIndex
         }
+        val chart = analysisChartView
+        if (chart != null) {
+            chart.focusArchiveTime(event.timeMs)
+            chart.cursorTimeMs = event.timeMs
+        }
         refreshAnalysisChart()
+        updateAnalysisEventRowStyles()
+        updateAnalysisChartReadout()
         val card = analysisChartsCard ?: return
         analysisScroll.post { analysisScroll.smoothScrollTo(0, (card.top + dp(4)).coerceAtLeast(0)) }
     }
