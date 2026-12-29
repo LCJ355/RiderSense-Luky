@@ -165,7 +165,7 @@ class ManualDoc(BaseDocTemplate):
             rightMargin=MARGIN_X,
             topMargin=MARGIN_TOP,
             bottomMargin=MARGIN_BOTTOM,
-            title="RiderSense-Luky - Manual de instalación, uso y configuración (V-1.3)",
+            title="RiderSense-Luky - Manual de instalación, uso y configuración (V-1.4)",
             author="RiderSense-Luky",
             subject="Manual de usuario",
             **kwargs,
@@ -191,7 +191,7 @@ class ManualDoc(BaseDocTemplate):
         canv.setFont("Helvetica-Bold", 9)
         canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 1.85 * cm, "MANUAL DE USUARIO")
         canv.setFont("Helvetica", 9)
-        canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 2.35 * cm, "V-1.3")
+        canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 2.35 * cm, "V-1.4")
         canv.restoreState()
 
     def draw_body(self, canv, doc):
@@ -207,7 +207,7 @@ class ManualDoc(BaseDocTemplate):
         canv.setFillColor(MUTED)
         canv.drawRightString(
             PAGE_W - doc.rightMargin, PAGE_H - 1.08 * cm,
-            "Manual de instalaci\u00f3n, uso y configuraci\u00f3n \u00b7 V-1.3",
+            "Manual de instalaci\u00f3n, uso y configuraci\u00f3n \u00b7 V-1.4",
         )
         canv.setFont("Helvetica", 7.5)
         canv.drawString(doc.leftMargin, 0.78 * cm, "github.com/LCJ355/RiderSense-Luky")
@@ -239,7 +239,7 @@ def build_story():
     ))
     story.append(Spacer(1, 0.9 * cm))
     cover_info = Table(
-        [[P("<b>Versi\u00f3n de la aplicaci\u00f3n</b><br/>RiderSense-Luky 1.3 (V-1.3)", "CoverInfo"),
+        [[P("<b>Versi\u00f3n de la aplicaci\u00f3n</b><br/>RiderSense-Luky 1.4 (V-1.4)", "CoverInfo"),
           P("<b>Requisitos</b><br/>Android 11 o superior, GPS y Bluetooth LE (opcional WT901)", "CoverInfo")],
          [P("<b>Repositorio</b><br/>github.com/LCJ355/RiderSense-Luky", "CoverInfo"),
           P("<b>Descargas y actualizaciones</b><br/>github.com/LCJ355/RiderSense-Luky/releases", "CoverInfo")]],
@@ -292,8 +292,10 @@ def build_story():
         "proceden siempre del <b>GPS del tel\u00e9fono</b>. El cambio de fuente es expl\u00edcito: la app "
         "nunca salta de una a otra por su cuenta.",
     ))
-    story.append(P("1.2 Novedades de la versión 1.3", "H2"))
+    story.append(P("1.2 Novedades de la versión 1.4", "H2"))
     story.extend(bullets([
+        "<b>Brújula:</b> la aguja roja apunta al rumbo magnético y gira en el mismo sentido que la moto; "
+        "al girar a la derecha la aguja gira a la derecha y los grados aumentan (N=0°, E=90°, S=180°, O=270°).",
         "<b>Gráficas en vivo a 20 Hz</b>: Inclinación (Roll y Pitch, ±90° con las líneas de la inclinación "
         "máxima del rider), Velocidad GPS, Aceleración lateral, Vibración, Acelerómetro y Giroscopio. "
         "Selector de gráficas visibles, pausa, arrastre y zoom sobre 125 s de historial, doble toque para "
@@ -306,8 +308,7 @@ def build_story():
         "<b>Comparativa de rutas</b> independiente desde Rutas y gráficas de rutas largas sin huecos.",
         "Una fila IMU por muestra, dt ampliado a 1 s, vibración como evento propio y correcciones de permisos.",
         "<b>Sensores del teléfono:</b> postura de montaje seleccionable (plano, paisaje o vertical) con "
-        "pitch y roll remapeados a los ejes de la moto, nivelación guardada por fuente y brújula con la "
-        "aguja del norte girando en el sentido correcto.",
+        "pitch y roll remapeados a los ejes de la moto y nivelación guardada por fuente.",
         "Manual de uso en PDF disponible en la carpeta APKs y en las releases de GitHub.",
     ]))
 
@@ -331,7 +332,7 @@ def build_story():
     story.append(P("2.2 Descargar la aplicaci\u00f3n", "H2"))
     story.append(P(
         "El APK oficial se publica en GitHub: <b>github.com/LCJ355/RiderSense-Luky/releases</b>. "
-        "Descarga el archivo <b>RiderSense-Luky-V-1.3.apk</b> de la \u00faltima release. "
+        "Descarga el archivo <b>RiderSense-Luky-V-1.4.apk</b> de la \u00faltima release. "
         "Tambi\u00e9n puedes actualizar desde la propia app en <b>INFORMACI\u00d3N > Buscar actualizaci\u00f3n</b>, "
         "que compara la versi\u00f3n instalada con la publicada y ofrece el enlace de descarga del APK.",
     ))
@@ -387,11 +388,11 @@ def build_story():
     ]))
     story.append(P("3.2 Brújula", "H2"))
     story.append(P(
-        "La brújula circular muestra el rumbo magnético en grados (000° a 359°) en el centro. La rosa de "
-        "los vientos es fija (N arriba) y la aguja roja marca el norte, con la cola azul en el sur: al "
-        "girar hacia la derecha la aguja roja se mueve en sentido contrario al rumbo, como en una brújula "
-        "física. El rumbo se calcula a partir del yaw del WT901 (invertido porque su yaw crece en sentido "
-        "antihorario) o del azimut de los sensores del teléfono. Aleja el móvil o el sensor de masas "
+        "La brújula circular muestra el rumbo magnético en grados (000° a 359°) en el centro, con la rosa de "
+        "los vientos fija (N arriba, E a la derecha, S abajo y O a la izquierda). La aguja roja apunta hacia "
+        "el rumbo: al girar a la derecha la aguja gira a la derecha y los grados aumentan (N=0°, E=90°, "
+        "S=180°, O=270°). El rumbo se calcula a partir del yaw del WT901 (invertido porque su yaw crece en "
+        "sentido antihorario) o del azimut de los sensores del teléfono. Aleja el móvil o el sensor de masas "
         "metálicas y altavoces para evitar desviaciones.",
     ))
     story.append(P("3.3 Velocidad GPS", "H2"))
@@ -829,7 +830,7 @@ def build_story():
     ))
     story.append(Spacer(1, 0.4 * cm))
     story.append(P(
-        "RiderSense-Luky V-1.3 · Manual generado para acompañar a la release V-1.3. "
+        "RiderSense-Luky V-1.4 · Manual generado para acompañar a la release V-1.4. "
         "Conduce con precauci\u00f3n y no manipules el m\u00f3vil mientras est\u00e1s en marcha.",
         "Caption",
     ))

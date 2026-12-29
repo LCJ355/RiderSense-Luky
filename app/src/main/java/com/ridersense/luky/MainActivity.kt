@@ -1088,8 +1088,9 @@ class MainActivity : Activity() {
                     content.addView(infoParagraph(
                         "El medidor muestra la inclinación (roll) y la columna izquierda el PITCH " +
                             "(+ arriba / − abajo).\n\n" +
-                            "La brújula muestra el rumbo magnético en grados: la punta roja es el norte y gira " +
-                            "en sentido contrario al rumbo, como una brújula física.\n\n" +
+                            "La brújula muestra el rumbo magnético en grados: la aguja roja apunta hacia el rumbo " +
+                            "y gira en el mismo sentido que la moto. Al girar a la derecha la aguja gira a la " +
+                            "derecha y los grados aumentan (N=0°, E=90°, S=180°, O=270°).\n\n" +
                             "Los iconos de arriba a la derecha cambian el origen de datos; el icono de diana " +
                             "pone a 0 la referencia y borra los máximos alcanzados.\n\n" +
                             "La barra inferior muestra el tiempo y el botón Guardar Ruta / Detener."
@@ -1153,7 +1154,9 @@ class MainActivity : Activity() {
                 5 -> {
                     content.addView(infoHeading("Versión instalada: $version"))
                     content.addView(infoParagraph(
-                        "V-1.3\n" +
+                        "V-1.4\n" +
+                            "• Brújula: la aguja roja apunta al rumbo magnético y gira en el mismo sentido que la moto; al girar a la derecha, la aguja gira a la derecha y los grados aumentan (N=0°, E=90°, S=180°, O=270°).\n\n" +
+                            "V-1.3\n" +
                             "• Gráficas en vivo a 20 Hz: Inclinación (±90° con la inclinación máxima del rider), Velocidad GPS, A. lateral, Vibración, Acelerómetro y Giroscopio.\n" +
                             "• Selector de gráficas visibles, pausa, arrastre y zoom sobre 125 s de historial, doble toque para volver al directo y eje de tiempo relativo.\n" +
                             "• Valores actuales con color por serie y avisos si no hay sensor o señal GPS.\n" +
@@ -1161,7 +1164,7 @@ class MainActivity : Activity() {
                             "• GPS filtrado por precisión (≤30 m) y frescura (5 s): velocidad coherente, «—» sin fix fiable y rumbo solo con fixes válidos.\n" +
                             "• Comparativa de rutas independiente desde Rutas y gráficas de rutas largas sin huecos.\n" +
                             "• Una fila IMU por muestra, dt ampliado a 1 s, vibración como evento propio y correcciones de permisos.\n" +
-                            "• Sensores del teléfono: postura de montaje seleccionable (plano, paisaje o vertical) con pitch y roll remapeados a los ejes de la moto, nivelación guardada por fuente y brújula con la aguja del norte girando en el sentido correcto.\n\n" +
+                            "• Sensores del teléfono: postura de montaje seleccionable (plano, paisaje o vertical) con pitch y roll remapeados a los ejes de la moto y nivelación guardada por fuente.\n\n" +
                             "V-1.2\n" +
                             "• Gráficas de ruta: cursor de lectura, eje de tiempo y estadísticas de ventana y ruta.\n" +
                             "• Mini-mapa navegable, presets de ventana, doble toque y vista ampliada sincronizada.\n" +
