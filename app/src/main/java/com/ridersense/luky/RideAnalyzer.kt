@@ -9,7 +9,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
-import kotlin.math.tan
 
 /** Umbrales de la evaluación del piloto; se guardan en preferencias y se editan en Configuración. */
 data class EvalThresholds(
@@ -96,9 +95,11 @@ object RideAnalyzer {
     const val KIND_RHYTHM = 4
     const val KIND_SPEED = 5
     const val KIND_CURVE = 6
+    const val KIND_VIBRATION = 7
 
-    private const val GPS_ACCURACY_MAX_M = 30f
     private const val MOVING_KMH = 5f
+    /** Hueco máximo entre muestras IMU para seguir tratándolas como continuas. */
+    private const val MAX_IMU_DT_MS = 1_000L
 
     /** Analiza un CSV de sesión. Con `includeCharts = false` se omite el remuestreo para comparativas. */
     fun analyze(file: File, thresholds: EvalThresholds, includeCharts: Boolean = true): RideAnalysis {
@@ -138,8 +139,7 @@ object RideAnalyzer {
                         val lat = c[4].trim().toDoubleOrNull() ?: continue
                         val lon = c[5].trim().toDoubleOrNull() ?: continue
                         val acc = c[6].trim().toFloatOrNull() ?: Float.NaN
-                        if (lat == 0.0 && lon == 0.0) continue
-                        if (!acc.isFinite() || acc > GPS_ACCURACY_MAX_M) continue
+                        if (!GpsQuality.isValidFix(lat, lon, acc)) continue
                         val speed = c[7].trim().toFloatOrNull()
                         gpsT.add(elapsed)
                         gpsSpeed.add(if (speed != null && speed.isFinite() && speed >= 0f) speed else Float.NaN)
@@ -394,7 +394,7 @@ object RideAnalyzer {
             for (i in 0 until nImu) {
                 val roll = filteredRoll[i]
                 val speed = speedAtImu[i]
-                val dt = if (i > 0) (imuT[i] - prevT).coerceIn(0L, 120L).toFloat() else 0f
+                val dt = if (i > 0) (imuT[i] - prevT).coerceIn(0L, MAX_IMU_DT_MS).toFloat() else 0f
                 prevT = imuT[i]
                 val gated = roll.isFinite() && speed.isFinite() && speed >= minSpeed
                 if (!gated) {
@@ -438,7 +438,7 @@ object RideAnalyzer {
             for (i in 1 until nImu) {
                 val dtMs = imuT[i] - imuT[i - 1]
                 val speedOk = speedAtImu[i].isFinite() && speedAtImu[i] >= minSpeed
-                if (dtMs !in 5..120 || !speedOk || !filteredRoll[i].isFinite() || !filteredRoll[i - 1].isFinite()) {
+                if (dtMs !in 5L..MAX_IMU_DT_MS || !speedOk || !filteredRoll[i].isFinite() || !filteredRoll[i - 1].isFinite()) {
                     if (rateActive && rateDurMs >= 100f) addRateEvent(curveEvents, rateSegStart, rateSegLast, ratePeak, t0)
                     rateActive = false
                     rateDurMs = 0f
@@ -582,7 +582,7 @@ object RideAnalyzer {
         // Una vibración excesiva deja constancia como aviso en la lista, sin hora concreta.
         if (vibrScore != null && vibrScore!! < 100) {
             val pts = (100 - vibrScore!!).toFloat()
-            events.add(AnalysisEvent(0L, BLOCK_VIBRATION, KIND_SPEED, "Vibración elevada",
+            events.add(AnalysisEvent(0L, BLOCK_VIBRATION, KIND_VIBRATION, "Vibración elevada",
                 "Media ${fmt(vibrRms ?: 0f, 3)} g en el recorrido", pts))
         }
 
@@ -798,12 +798,13 @@ object RideAnalyzer {
             prefix[i + 1] = prefix[i] + (if (valid[i]) mag[i].toDouble() else 0.0)
         }
         val out = FloatArray(n) { Float.NaN }
+        val halfWindow = ImuDerived.VIBRATION_WINDOW_MS / 2L
         var left = 0
         var right = 0
         for (i in 0 until n) {
             val center = times[i]
-            while (left < n && times[left] < center - 250) left++
-            while (right < n && times[right] <= center + 250) right++
+            while (left < n && times[left] < center - halfWindow) left++
+            while (right < n && times[right] <= center + halfWindow) right++
             if (!valid[i]) continue
             var sum = 0.0
             var count = 0
@@ -836,6 +837,9 @@ object RideAnalyzer {
         val nImu = imuT.size
         val nGps = gpsT.size
         val step = if (durationMs <= 500L * 20_000) 500L else (durationMs / 20_000L).coerceAtLeast(1L)
+        // En rutas muy largas el remuestreo espacia las muestras; la tolerancia crece con el paso.
+        val imuToleranceMs = maxOf(700L, step)
+        val gpsToleranceMs = maxOf(3_500L, step * 2L)
         val count = (durationMs / step).toInt() + 1
         val times = LongArray(count)
         val rollOut = FloatArray(count) { Float.NaN }
@@ -868,29 +872,29 @@ object RideAnalyzer {
             val abs = t0 + rel
             while (pImu + 1 < nImu && imuT[pImu + 1] <= abs) pImu++
             var roll = Float.NaN
-            if (nImu > 0 && abs >= imuT[pImu] && abs - imuT[pImu] <= 700) {
+            if (nImu > 0 && abs >= imuT[pImu] && abs - imuT[pImu] <= imuToleranceMs) {
                 val r = filteredRoll.getOrElse(pImu) { Float.NaN }
                 if (r.isFinite()) roll = r
             }
             var pitch = Float.NaN
-            if (nImu > 0 && abs >= imuT[pImu] && abs - imuT[pImu] <= 700) {
+            if (nImu > 0 && abs >= imuT[pImu] && abs - imuT[pImu] <= imuToleranceMs) {
                 val p = imuPitch.getOrElse(pImu) { Float.NaN }
                 if (p.isFinite()) pitch = p
             }
             while (pGps + 1 < nGps && gpsT[pGps + 1] <= abs) pGps++
             var speed = Float.NaN
-            if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= 3500) {
+            if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= gpsToleranceMs) {
                 val v = gpsSpeed[pGps]
                 if (v.isFinite()) speed = v
             }
             var distance = Float.NaN
-            if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= 3500) {
+            if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= gpsToleranceMs) {
                 val d = gpsDistKm.getOrElse(pGps) { Float.NaN }
                 if (d.isFinite()) distance = d
             }
             var lat = Double.NaN
             var lon = Double.NaN
-            if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= 3500) {
+            if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= gpsToleranceMs) {
                 val la = gpsLat.getOrElse(pGps) { Double.NaN }
                 val lo = gpsLon.getOrElse(pGps) { Double.NaN }
                 if (la.isFinite() && lo.isFinite()) {
@@ -902,8 +906,7 @@ object RideAnalyzer {
             pitchOut[g] = pitch
             speedOut[g] = speed
             if (roll.isFinite() && speed.isFinite() && speed >= MOVING_KMH) {
-                val clamped = min(abs(roll), 75f)
-                lateralOut[g] = tan(Math.toRadians(clamped.toDouble())).toFloat()
+                lateralOut[g] = ImuDerived.lateralMagnitudeG(roll)
             }
             vibrOut[g] = bucketRms[(rel / 500L).toInt().coerceIn(0, bucketCount - 1)]
             distanceOut[g] = distance

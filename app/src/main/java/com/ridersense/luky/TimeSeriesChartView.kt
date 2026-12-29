@@ -138,6 +138,8 @@ class TimeSeriesChartView @JvmOverloads constructor(
     private var archiveSpanMs = 1L
     private var archiveStartMs = 0L
     private var archiveWindowMs = 1L
+    /** Hueco máximo tolerado en modo archivo; crece con el paso de remuestreo de rutas largas. */
+    private var archiveGapToleranceMs = MAX_GAP_MS
     private var dragActive = false
     private var cursorDrag = false
     private var overviewDrag = false
@@ -166,23 +168,73 @@ class TimeSeriesChartView @JvmOverloads constructor(
     private var dualAxis = false
     private var secondaryDecimals = 1
 
+    /** Modo en vivo: instante final de la ventana cuando está congelada; null si sigue al reloj. */
+    private var liveViewEndMs: Long? = null
+    /** Duración de la ventana visible en vivo (puede cambiar con el zoom sin tocar los chips). */
+    private var liveWindowMs: Long = 30_000L
+    private var liveDragActive = false
+    private val liveBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 10f * scaledDensity
+        textAlign = Paint.Align.RIGHT
+        typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        fontFeatureSettings = "tnum"
+    }
+
+    /** True cuando la vista en vivo está congelada (pausa manual o gesto de zoom/arrastre). */
+    val liveFrozen: Boolean
+        get() = !archiveMode && liveViewEndMs != null
+
+    /**
+     * Avisa de que la vista en vivo pasó a congelada (true) o volvió a seguir al reloj (false),
+     * por ejemplo tras arrastrar, pellizcar o hacer doble toque. La pausa manual no avisa.
+     */
+    var onLiveViewChanged: ((Boolean) -> Unit)? = null
+
+    /** Texto que se muestra cuando no hay ningún dato dibujable en la ventana. */
+    var emptyText: String = "Sin datos"
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
     /** Segundos visibles en el eje X. */
     var windowSeconds: Int = 30
         set(value) {
             field = value.coerceIn(5, 120)
+            if (!archiveMode) {
+                liveWindowMs = field * 1000L
+                if (liveViewEndMs != null) clampLiveViewport()
+            }
             invalidate()
         }
 
     private val scaleGestureDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
-            if (!archiveMode) return false
-            val newSpan = (archiveWindowMs / detector.scaleFactor).toLong()
-                .coerceIn(MIN_ARCHIVE_WINDOW_MS, archiveSpanMs)
+            if (archiveMode) {
+                val newSpan = (archiveWindowMs / detector.scaleFactor).toLong()
+                    .coerceIn(MIN_ARCHIVE_WINDOW_MS, archiveSpanMs)
+                val plotLeft = plotLeft()
+                val plotRight = plotRight()
+                val ratio = ((detector.focusX - plotLeft) / (plotRight - plotLeft)).coerceIn(0f, 1f)
+                val focusTime = archiveStartMs + (archiveWindowMs * ratio).toLong()
+                setArchiveViewport(focusTime - (newSpan * ratio).toLong(), newSpan)
+                return true
+            }
+            // Zoom en vivo: la primera vez congela la vista y a partir de ahí mantiene el foco.
+            val now = SystemClock.elapsedRealtime()
+            if (liveViewEndMs == null) enterLiveFrozenFromGesture(now)
             val plotLeft = plotLeft()
             val plotRight = plotRight()
+            if (plotRight <= plotLeft) return true
             val ratio = ((detector.focusX - plotLeft) / (plotRight - plotLeft)).coerceIn(0f, 1f)
-            val focusTime = archiveStartMs + (archiveWindowMs * ratio).toLong()
-            setArchiveViewport(focusTime - (newSpan * ratio).toLong(), newSpan)
+            val spanBefore = liveWindowMs
+            val spanAfter = (spanBefore / detector.scaleFactor).toLong()
+                .coerceIn(MIN_LIVE_WINDOW_MS, MAX_LIVE_WINDOW_MS)
+            val endNow = liveViewEndMs ?: now
+            val focusTime = endNow - spanBefore + (spanBefore * ratio).toLong()
+            val newEnd = focusTime + (spanAfter * (1f - ratio)).toLong()
+            setLiveViewport(newEnd, spanAfter, allowAutoResume = false)
             return true
         }
     })
@@ -240,11 +292,18 @@ class TimeSeriesChartView @JvmOverloads constructor(
             invalidate()
         }
 
-    /** Línea horizontal de referencia opcional (límite de velocidad). */
-    var referenceLine: ReferenceLine? = null
+    /** Líneas horizontales de referencia (límite de velocidad, inclinación máxima, umbral...). */
+    var referenceLines: List<ReferenceLine> = emptyList()
         set(value) {
             field = value
             invalidate()
+        }
+
+    /** Línea horizontal de referencia única; se conserva por comodidad para las vistas de ruta. */
+    var referenceLine: ReferenceLine?
+        get() = referenceLines.firstOrNull()
+        set(value) {
+            referenceLines = if (value == null) emptyList() else listOf(value)
         }
 
     /**
@@ -273,10 +332,14 @@ class TimeSeriesChartView @JvmOverloads constructor(
         this.secondaryDecimals = secondaryDecimals
         distanceAxis = false
         archiveMode = false
+        archiveGapToleranceMs = MAX_GAP_MS
+        liveViewEndMs = null
+        liveWindowMs = windowSeconds * 1000L
+        liveDragActive = false
         markers = emptyList()
         curveSpans = emptyList()
         speedMarks = emptyList()
-        referenceLine = null
+        referenceLines = emptyList()
         highlightedMarkerMs = null
         lastTapTime = 0L
         overviewDrag = false
@@ -285,18 +348,23 @@ class TimeSeriesChartView @JvmOverloads constructor(
         invalidate()
     }
 
-    /** Añade una muestra en `timeMs` (reloj monotónico) con un valor por serie; NaN deja hueco. */
-    fun addSample(timeMs: Long, values: List<Float>) {
+    /**
+     * Añade una muestra en `timeMs` (reloj monotónico) con un valor por serie; NaN deja hueco.
+     * Con `invalidate = false` solo se acumula el dato (el llamador decide cuándo repintar).
+     * Mientras la vista en vivo está congelada no se descarta historial antiguo.
+     */
+    fun addSample(timeMs: Long, values: List<Float>, invalidate: Boolean = true) {
         if (series.isEmpty()) return
+        val followLive = liveViewEndMs == null
         for (index in series.indices) {
             val buffer = samples[index]
             val value = values.getOrElse(index) { Float.NaN }
             buffer.addLast(Sample(timeMs, value))
-            while (!archiveMode && buffer.isNotEmpty() && timeMs - buffer.first().timeMs > MAX_AGE_MS) {
+            while (!archiveMode && followLive && buffer.isNotEmpty() && timeMs - buffer.first().timeMs > MAX_AGE_MS) {
                 buffer.removeFirst()
             }
         }
-        invalidate()
+        if (invalidate) invalidate()
     }
 
     /**
@@ -314,6 +382,11 @@ class TimeSeriesChartView @JvmOverloads constructor(
         val keep = keepViewport && totalSpan == archiveSpanMs
         archiveMode = true
         archiveSpanMs = totalSpan
+        val sampleStep = if (timesMs.size >= 2) {
+            val span = timesMs.last() - timesMs.first()
+            if (span > 0L) span / (timesMs.size - 1) else 0L
+        } else 0L
+        archiveGapToleranceMs = maxOf(MAX_GAP_MS, sampleStep * ARCHIVE_GAP_FACTOR)
         this.markers = markers
         highlightedMarkerMs = null
         samples.forEach { it.clear() }
@@ -409,8 +482,9 @@ class TimeSeriesChartView @JvmOverloads constructor(
         }
         val right = buffer[lo]
         val left = if (lo > 0) buffer[lo - 1] else null
-        val rightOk = right.value.isFinite() && abs(right.timeMs - timeMs) <= MAX_GAP_MS
-        val leftOk = left != null && left.value.isFinite() && abs(timeMs - left.timeMs) <= MAX_GAP_MS
+        val tolerance = gapToleranceMs()
+        val rightOk = right.value.isFinite() && abs(right.timeMs - timeMs) <= tolerance
+        val leftOk = left != null && left.value.isFinite() && abs(timeMs - left.timeMs) <= tolerance
         if (leftOk && rightOk && left != null && right.timeMs != left.timeMs) {
             val fraction = ((timeMs - left.timeMs).toFloat() / (right.timeMs - left.timeMs)).coerceIn(0f, 1f)
             return left.value + (right.value - left.value) * fraction
@@ -424,12 +498,18 @@ class TimeSeriesChartView @JvmOverloads constructor(
         }
     }
 
-    /** Mínimo, máximo y media de la primera serie dentro de la ventana visible. */
+    /** Mínimo, máximo y media de la primera serie dentro de la ventana visible (archivo o en vivo). */
     fun windowStats(): WindowStats? {
-        if (!archiveMode) return null
         val buffer = samples.firstOrNull() ?: return null
-        val from = archiveStartMs
-        val to = archiveStartMs + archiveWindowMs
+        val from: Long
+        val to: Long
+        if (archiveMode) {
+            from = archiveStartMs
+            to = archiveStartMs + archiveWindowMs
+        } else {
+            to = liveViewEndMs ?: SystemClock.elapsedRealtime()
+            from = to - liveWindowMs
+        }
         var lo = Float.POSITIVE_INFINITY
         var hi = Float.NEGATIVE_INFINITY
         var sum = 0.0
@@ -508,7 +588,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!archiveMode) return super.onTouchEvent(event)
+        if (!archiveMode) return handleLiveTouch(event)
         scaleGestureDetector.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -610,10 +690,94 @@ class TimeSeriesChartView @JvmOverloads constructor(
     private fun plotTop(): Float = PLOT_TOP_DP * density
 
     private fun plotBottom(): Float {
-        if (!archiveMode) return height - PLOT_BOTTOM_DP * density
         val labelSpace = xAxisTextPaint.textSize + 7f * density
+        if (!archiveMode) return height - PLOT_BOTTOM_DP * density - labelSpace
         val overviewSpace = OVERVIEW_HEIGHT_DP * density + 8f * density
         return height - PLOT_BOTTOM_DP * density - labelSpace - overviewSpace
+    }
+
+    /**
+     * Toques en modo vivo: un dedo en horizontal desplaza la ventana (congelando la vista),
+     * dos dedos hacen zoom y el doble toque vuelve a seguir el reloj. El gesto vertical
+     * se deja al ScrollView padre para no bloquear el desplazamiento de la pantalla.
+     */
+    private fun handleLiveTouch(event: MotionEvent): Boolean {
+        scaleGestureDetector.onTouchEvent(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x
+                downY = event.y
+                dragMoved = false
+                liveDragActive = false
+                multiTouch = false
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                multiTouch = true
+                liveDragActive = false
+                parent?.requestDisallowInterceptTouchEvent(true)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount == 1 && !multiTouch) {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    if (!liveDragActive) {
+                        if (abs(dx) > touchSlop && abs(dx) > abs(dy)) {
+                            liveDragActive = true
+                            dragMoved = true
+                            dragLastX = event.x
+                            if (liveViewEndMs == null) enterLiveFrozenFromGesture()
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        } else if (abs(dy) > touchSlop && abs(dy) > abs(dx)) {
+                            parent?.requestDisallowInterceptTouchEvent(false)
+                        }
+                    } else {
+                        val plotWidth = (plotRight() - plotLeft()).coerceAtLeast(1f)
+                        val step = (-(event.x - dragLastX) / plotWidth * liveWindowMs).toLong()
+                        dragLastX = event.x
+                        if (step != 0L) {
+                            val currentEnd = liveViewEndMs ?: SystemClock.elapsedRealtime()
+                            setLiveViewport(currentEnd + step, liveWindowMs, allowAutoResume = true)
+                        }
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                val now = SystemClock.uptimeMillis()
+                if (!dragMoved && !multiTouch && event.pointerCount == 1) {
+                    val x = event.x
+                    val y = event.y
+                    val inPlot = x >= plotLeft() && x <= plotRight() && y >= plotTop() && y <= plotBottom()
+                    val doubleTap = inPlot &&
+                        now - lastTapTime <= android.view.ViewConfiguration.getDoubleTapTimeout() &&
+                        abs(x - lastTapX) <= 48f * density && abs(y - lastTapY) <= 48f * density
+                    if (doubleTap) {
+                        lastTapTime = 0L
+                        if (liveViewEndMs != null) {
+                            liveViewEndMs = null
+                            liveWindowMs = windowSeconds * 1000L
+                            invalidate()
+                            onLiveViewChanged?.invoke(false)
+                        }
+                    } else if (inPlot) {
+                        lastTapTime = now
+                        lastTapX = x
+                        lastTapY = y
+                    }
+                }
+                liveDragActive = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                liveDragActive = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+                return true
+            }
+        }
+        return true
     }
 
     private fun overviewTop(): Float = height - 4f * density - OVERVIEW_HEIGHT_DP * density
@@ -651,6 +815,81 @@ class TimeSeriesChartView @JvmOverloads constructor(
         invalidate()
     }
 
+    /**
+     * Congela la vista en vivo en `atMs` con la ventana actual. No avisa a [onLiveViewChanged]:
+     * está pensado para la pausa manual coordinada desde la pantalla. Si ya estaba congelada, no hace nada.
+     */
+    fun pauseLive(atMs: Long = SystemClock.elapsedRealtime()) {
+        if (archiveMode || liveViewEndMs != null) return
+        liveWindowMs = windowSeconds * 1000L
+        val now = SystemClock.elapsedRealtime()
+        val minEnd = min(now, earliestLiveTimeMs() + liveWindowMs)
+        liveViewEndMs = min(atMs, now).coerceIn(minEnd, now)
+        invalidate()
+    }
+
+    /** Vuelve a seguir el reloj en vivo con la ventana de los chips y descarta un zoom congelado. */
+    fun resumeLive() {
+        if (archiveMode) return
+        val wasFrozen = liveViewEndMs != null
+        liveViewEndMs = null
+        liveWindowMs = windowSeconds * 1000L
+        if (wasFrozen) invalidate()
+    }
+
+    /** Primer instante disponible entre todas las series, o el reloj si aún no hay muestras. */
+    private fun earliestLiveTimeMs(): Long {
+        var oldest = Long.MAX_VALUE
+        for (buffer in samples) {
+            val first = buffer.firstOrNull() ?: continue
+            if (first.timeMs < oldest) oldest = first.timeMs
+        }
+        return if (oldest == Long.MAX_VALUE) SystemClock.elapsedRealtime() else oldest
+    }
+
+    /** Congela la vista por un gesto (arrastre o zoom) y pide a la pantalla que pare el muestreo. */
+    private fun enterLiveFrozenFromGesture(atMs: Long = SystemClock.elapsedRealtime()) {
+        if (archiveMode || liveViewEndMs != null) return
+        liveWindowMs = windowSeconds * 1000L
+        val now = SystemClock.elapsedRealtime()
+        val minEnd = min(now, earliestLiveTimeMs() + liveWindowMs)
+        liveViewEndMs = atMs.coerceIn(minEnd, now)
+        invalidate()
+        onLiveViewChanged?.invoke(true)
+    }
+
+    /**
+     * Fija la ventana visible en vivo a `spanMs` terminando en `endMs`. Si `allowAutoResume` es true
+     * y el borde derecho alcanza el presente, la vista vuelve a seguir al reloj y avisa con false.
+     */
+    private fun setLiveViewport(endMs: Long, spanMs: Long, allowAutoResume: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        val span = spanMs.coerceIn(MIN_LIVE_WINDOW_MS, MAX_LIVE_WINDOW_MS)
+        val minEnd = min(now, earliestLiveTimeMs() + span)
+        val end = endMs.coerceIn(minEnd, now)
+        if (allowAutoResume && end >= now - LIVE_RESUME_THRESHOLD_MS) {
+            liveViewEndMs = null
+            liveWindowMs = windowSeconds * 1000L
+            invalidate()
+            onLiveViewChanged?.invoke(false)
+        } else {
+            liveWindowMs = span
+            liveViewEndMs = end
+            invalidate()
+        }
+    }
+
+    /** Mantiene la ventana congelada dentro de los límites cuando cambia el tamaño de ventana. */
+    private fun clampLiveViewport() {
+        val frozenEnd = liveViewEndMs ?: return
+        val now = SystemClock.elapsedRealtime()
+        val span = liveWindowMs.coerceIn(MIN_LIVE_WINDOW_MS, MAX_LIVE_WINDOW_MS)
+        liveWindowMs = span
+        val minEnd = min(now, earliestLiveTimeMs() + span)
+        liveViewEndMs = frozenEnd.coerceIn(minEnd, now)
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val left = plotLeft()
@@ -671,8 +910,9 @@ class TimeSeriesChartView @JvmOverloads constructor(
             canvas.drawLine(x, top, x, bottom, gridPaint)
         }
 
-        val now = if (archiveMode) archiveStartMs + archiveWindowMs else SystemClock.elapsedRealtime()
-        val windowMs = if (archiveMode) archiveWindowMs else windowSeconds * 1000L
+        val liveNow = if (archiveMode) 0L else (liveViewEndMs ?: SystemClock.elapsedRealtime())
+        val now = if (archiveMode) archiveStartMs + archiveWindowMs else liveNow
+        val windowMs = if (archiveMode) archiveWindowMs else liveWindowMs
         val start = if (archiveMode) archiveStartMs else now - windowMs
 
         // Calcula el rango vertical con las muestras visibles (y el secundario si hay doble eje).
@@ -698,8 +938,10 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 }
             }
         }
-        val reference = referenceLine
-        if (reference != null && reference.value.isFinite() && reference.value > hi) hi = reference.value
+        val references = referenceLines
+        for (reference in references) {
+            if (reference.value.isFinite() && reference.value > hi) hi = reference.value
+        }
         val range = computeRange(lo, hi, hasAny)
         val minV = range.first
         val maxV = range.second
@@ -734,8 +976,9 @@ class TimeSeriesChartView @JvmOverloads constructor(
             curvePaint.alpha = 255
         }
 
-        // Línea de referencia opcional (límite de velocidad).
-        if (reference != null && reference.value.isFinite()) {
+        // Líneas de referencia (límite de velocidad, inclinación máxima, umbral...).
+        for (reference in references) {
+            if (!reference.value.isFinite()) continue
             referencePaint.color = reference.color
             canvas.drawLine(left, yOf(reference.value), right, yOf(reference.value), referencePaint)
         }
@@ -746,12 +989,24 @@ class TimeSeriesChartView @JvmOverloads constructor(
         if (archiveMode && archiveWindowMs < archiveSpanMs) {
             val zoom = archiveSpanMs.toFloat() / archiveWindowMs.toFloat()
             val label = String.format(Locale.US, "ZOOM %.1fx", zoom)
-            val zoomPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            zoomPaint.color = Color.rgb(244, 81, 30)
-            zoomPaint.textSize = 10f * scaledDensity
-            zoomPaint.textAlign = Paint.Align.RIGHT
-            zoomPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            canvas.drawText(label, right, top + textSize, zoomPaint)
+            liveBadgePaint.color = Color.rgb(244, 81, 30)
+            canvas.drawText(label, right, top + textSize, liveBadgePaint)
+        } else if (!archiveMode) {
+            // En vivo: avisa de la pausa y del zoom aplicado sobre la ventana de los chips.
+            val frozen = liveViewEndMs != null
+            val zoom = (windowSeconds * 1000f) / liveWindowMs.coerceAtLeast(1L)
+            val showZoom = abs(zoom - 1f) > 0.05f
+            if (frozen || showZoom) {
+                val label = buildString {
+                    if (frozen) append("PAUSA")
+                    if (showZoom) {
+                        if (isNotEmpty()) append(" · ")
+                        append(String.format(Locale.US, "ZOOM %.1fx", zoom))
+                    }
+                }
+                liveBadgePaint.color = Color.rgb(244, 81, 30)
+                canvas.drawText(label, right, top + textSize, liveBadgePaint)
+            }
         }
         canvas.drawText(formatValue((minV + maxV) / 2f), 0f, (top + bottom) / 2f + textSize / 3f, axisTextPaint)
         canvas.drawText(formatValue(minV), 0f, bottom, axisTextPaint)
@@ -772,7 +1027,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
             canvas.drawText(rightLabel(secMinV), rightX, bottom, rightAxisTextPaint)
         }
 
-        // Etiquetas del eje X: tiempo de sesión (solo en gráficas de archivo).
+        // Etiquetas del eje X: tiempo de sesión en archivo y tiempo relativo al presente en vivo.
         if (archiveMode) {
             val labelY = bottom + 4f * density + xAxisTextPaint.textSize
             for (i in 0..4) {
@@ -787,6 +1042,8 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 canvas.drawText(label, x, labelY, xAxisTextPaint)
             }
             xAxisTextPaint.textAlign = Paint.Align.LEFT
+        } else {
+            drawLiveTimeAxis(canvas, left, right, bottom, plotWidth, start, windowMs, liveNow)
         }
 
         // Marcadores de eventos (solo en sesiones archivadas).
@@ -936,8 +1193,9 @@ class TimeSeriesChartView @JvmOverloads constructor(
             speedMarkPaint.alpha = 255
         }
 
-        // Etiqueta del límite por encima de trazas y marcadores para que quede legible.
-        if (reference != null && reference.value.isFinite()) {
+        // Etiquetas de las referencias por encima de trazas y marcadores para que queden legibles.
+        for (reference in references) {
+            if (!reference.value.isFinite()) continue
             val refY = yOf(reference.value)
             referenceTextPaint.color = reference.color
             canvas.drawText(
@@ -967,7 +1225,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
 
         if (!hasAny) {
             canvas.drawText(
-                "Sin datos",
+                emptyText,
                 (left + right) / 2f,
                 (top + bottom) / 2f + emptyTextPaint.textSize / 3f,
                 emptyTextPaint
@@ -1020,7 +1278,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
         fun emit(timeMs: Long, value: Float, checkGap: Boolean) {
             val x = xOf(timeMs)
             val y = yOf(value)
-            if (!open || (checkGap && timeMs - lastTime > MAX_GAP_MS)) {
+            if (!open || (checkGap && timeMs - lastTime > gapToleranceMs())) {
                 closeSegment()
                 path.moveTo(x, y)
                 open = true
@@ -1072,7 +1330,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
         for (i in first until lastExclusive) {
             val sample = buffer[i]
             // Los huecos reales se detectan sobre las muestras originales, no sobre los puntos reducidos.
-            if (previousSampleTime != Long.MIN_VALUE && sample.timeMs - previousSampleTime > MAX_GAP_MS) {
+            if (previousSampleTime != Long.MIN_VALUE && sample.timeMs - previousSampleTime > gapToleranceMs()) {
                 flushBucket()
                 closeSegment()
                 bucket = -1
@@ -1217,6 +1475,71 @@ class TimeSeriesChartView @JvmOverloads constructor(
         return nice * base
     }
 
+    /** Tolerancia de hueco activa: fija en vivo y escalada en archivos remuestreados. */
+    private fun gapToleranceMs(): Long = if (archiveMode) archiveGapToleranceMs else MAX_GAP_MS
+
+    /**
+     * Eje X del modo vivo: marcas a intervalos redondos relativas al instante actual
+     * («-30 s», «-20 s», «-10 s», «ahora»). Si la vista está congelada y el borde derecho no
+     * coincide con una marca, se etiqueta también ese borde para saber cuánto se ha retrocedido.
+     */
+    private fun drawLiveTimeAxis(
+        canvas: Canvas,
+        left: Float,
+        right: Float,
+        bottom: Float,
+        plotWidth: Float,
+        startMs: Long,
+        windowMs: Long,
+        liveNowMs: Long
+    ) {
+        if (windowMs <= 0L || plotWidth <= 0f) return
+        val labelY = bottom + 4f * density + xAxisTextPaint.textSize
+        val endMs = startMs + windowMs
+        val step = niceTimeStepMs(windowMs / 4L)
+        val maxK = (windowMs + step - 1L) / step
+        var lastLabelX = Float.NEGATIVE_INFINITY
+        for (k in maxK downTo 0) {
+            val t = liveNowMs - k * step
+            if (t < startMs || t > endMs) continue
+            val x = left + ((t - startMs).toFloat() / windowMs) * plotWidth
+            xAxisTextPaint.textAlign = when {
+                x - left < 20f * density -> Paint.Align.LEFT
+                right - x < 26f * density -> Paint.Align.RIGHT
+                else -> Paint.Align.CENTER
+            }
+            canvas.drawText(formatRelativeOffset(liveNowMs - t), x, labelY, xAxisTextPaint)
+            lastLabelX = x
+        }
+        if (endMs < liveNowMs - step / 4L) {
+            val label = formatRelativeOffset(liveNowMs - endMs)
+            val textWidth = xAxisTextPaint.measureText(label)
+            if (right - lastLabelX > textWidth + 16f * density) {
+                xAxisTextPaint.textAlign = Paint.Align.RIGHT
+                canvas.drawText(label, right, labelY, xAxisTextPaint)
+            }
+        }
+        xAxisTextPaint.textAlign = Paint.Align.LEFT
+    }
+
+    /** Paso «redondo» (1, 2, 5, 10, 15, 20, 30, 60 o 120 s) para las marcas del eje X en vivo. */
+    private fun niceTimeStepMs(targetMs: Long): Long {
+        val steps = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L, 15_000L, 20_000L, 30_000L, 60_000L, 120_000L)
+        for (step in steps) if (step >= targetMs) return step
+        return steps.last()
+    }
+
+    /** Etiqueta relativa al instante actual: «ahora», «-12 s», «-2 min» o «-1:30». */
+    private fun formatRelativeOffset(offsetMs: Long): String {
+        val seconds = (offsetMs / 1000L).coerceAtLeast(0L)
+        return when {
+            seconds == 0L -> "ahora"
+            seconds < 60L -> "-$seconds s"
+            seconds % 60L == 0L -> "-${seconds / 60L} min"
+            else -> String.format(Locale.US, "-%d:%02d", seconds / 60L, seconds % 60L)
+        }
+    }
+
     private fun formatValue(value: Float): String = String.format(Locale.US, "%.${decimals}f", value)
 
     private fun formatAxisTime(ms: Long): String {
@@ -1238,7 +1561,14 @@ class TimeSeriesChartView @JvmOverloads constructor(
         const val HIGHLIGHT_TOLERANCE_MS = 1500L
         private const val MAX_AGE_MS = 125_000L
         private const val MAX_GAP_MS = 1_500L
+        /** En modo archivo se toleran hasta dos pasos de remuestreo entre muestras válidas. */
+        private const val ARCHIVE_GAP_FACTOR = 2L
         private const val MIN_ARCHIVE_WINDOW_MS = 2_000L
+        /** Límites de la ventana visible al hacer zoom en vivo (2 s a 125 s de historial). */
+        private const val MIN_LIVE_WINDOW_MS = 2_000L
+        private const val MAX_LIVE_WINDOW_MS = MAX_AGE_MS
+        /** Margen para considerar que el arrastre en vivo ha llegado al presente. */
+        private const val LIVE_RESUME_THRESHOLD_MS = 300L
         private const val PLOT_LEFT_DP = 36f
         private const val PLOT_RIGHT_DP = 6f
         private const val PLOT_TOP_DP = 8f

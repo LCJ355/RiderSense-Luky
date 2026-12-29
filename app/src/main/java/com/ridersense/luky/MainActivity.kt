@@ -48,7 +48,10 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -116,7 +119,10 @@ class MainActivity : Activity() {
     private var phoneGyDps = Float.NaN
     private var phoneGzDps = Float.NaN
     private val phoneRotationMatrix = FloatArray(9)
+    private val phoneRemapMatrix = FloatArray(9)
     private val phoneOrientation = FloatArray(3)
+    /** Postura de montaje del móvil cuando la fuente es Teléfono (ver constantes PHONE_MOUNT_*). */
+    private var phoneMount = PHONE_MOUNT_FLAT_FRONT
     private val nearbyDevices = linkedMapOf<String, BluetoothDevice>()
     private val nearbyRssi = mutableMapOf<String, Int>()
     /** Indica si el anuncio BLE del dispositivo incluye el servicio FFE5 del WT901. */
@@ -199,6 +205,11 @@ class MainActivity : Activity() {
     private var peakPitchMax = Float.NaN
     private val curveDetector = CurveDetector()
     private var curveSnapshot = CurveDetector.Snapshot.EMPTY
+    /** Último tipo de trama de medida (0x51..0x54) y su marca para agrupar un ciclo completo. */
+    private var imuCycleLastType = -1
+    private var imuCycleLastElapsed = 0L
+    /** Marca de la última fila IMU emitida, para garantizar tiempos estrictamente crecientes. */
+    private var lastImuSampleElapsed = 0L
     @Volatile
     private var gpsBearing = Float.NaN
     private var gpsPreviousLat = Double.NaN
@@ -246,6 +257,14 @@ class MainActivity : Activity() {
             SCREEN_SETTINGS -> updateRxDebugText()
         }
     }
+    /** Refresca la UI cuando el último fix GPS supera la antigüedad máxima admitida. */
+    private val gpsStaleRunnable = Runnable {
+        if (!resumed) return@Runnable
+        when (currentScreen) {
+            SCREEN_HOME, SCREEN_VIEW -> refreshMetrics()
+            SCREEN_SETTINGS -> updateGpsSection()
+        }
+    }
 
     // Pantallas
     private lateinit var homeScroll: ScrollView
@@ -277,12 +296,24 @@ class MainActivity : Activity() {
     private lateinit var textModeButton: TextView
     private lateinit var chartsContainer: LinearLayout
     private lateinit var textContainer: LinearLayout
-    private lateinit var chartRoll: TimeSeriesChartView
-    private lateinit var chartSpeed: TimeSeriesChartView
-    private lateinit var chartRollValue: TextView
-    private lateinit var chartSpeedValue: TextView
+    private lateinit var chartPauseButton: TextView
+    private lateinit var chartPickerButton: TextView
     private lateinit var viewTextValue: TextView
     private val windowButtons = mutableListOf<TextView>()
+    private val liveChartBindings = mutableListOf<LiveChartBinding>()
+    private val activeLiveCharts = linkedSetOf<String>()
+    private var liveChartsPaused = false
+    private var samplerTicks = 0
+    // Derivados IMU para las gráficas en vivo; se actualizan con cada muestra y no afectan al CSV.
+    private val liveVibration = LiveVibrationMeter()
+    @Volatile
+    private var liveVibrationG = Float.NaN
+    @Volatile
+    private var liveLateralG = Float.NaN
+    @Volatile
+    private var liveAccelG = Float.NaN
+    private var chartSmoothRoll = Float.NaN
+    private var chartSmoothPitch = Float.NaN
     // Pantalla Configuración
     private lateinit var connectionValue: TextView
     private lateinit var connectedDeviceValue: TextView
@@ -291,6 +322,9 @@ class MainActivity : Activity() {
     private lateinit var disconnectButton: Button
     private lateinit var sensorSourceBleTab: TextView
     private lateinit var sensorSourcePhoneTab: TextView
+    private lateinit var phoneMountBlock: LinearLayout
+    private lateinit var phoneMountButton: TextView
+    private lateinit var phoneMountHint: TextView
     private lateinit var autoReconnectSwitch: Switch
     private lateinit var filterSwitch: Switch
     private var sensorSource = SENSOR_SOURCE_BLE
@@ -331,6 +365,8 @@ class MainActivity : Activity() {
     private var analysisResult: RideAnalysis? = null
     private var analysisLoadToken = 0
     private var analysisCompareToken = 0
+    private var routesCompareToken = 0
+    private var comparisonDialog: Dialog? = null
     private var analysisChartView: TimeSeriesChartView? = null
     private val analysisChartChips = mutableListOf<TextView>()
     private var analysisChartIndex = 0
@@ -367,21 +403,33 @@ class MainActivity : Activity() {
     /** Escucha de ubicación propia de la Activity para el modo "GPS en vivo sin grabar". */
     private val liveLocationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            val speed = if (location.hasSpeed()) location.speed * 3.6f else 0f
-            applyGpsFix(location.latitude, location.longitude, speed, location.accuracy)
+            val accuracy = if (location.hasAccuracy()) location.accuracy else Float.NaN
+            if (!GpsQuality.isValidFix(
+                    location.latitude, location.longitude, accuracy, GpsQuality.ageMs(location)
+                )
+            ) return
+            val speedKmh = GpsQuality.speedKmh(location.hasSpeed(), location.speed)
+            applyGpsFix(location.latitude, location.longitude, speedKmh, accuracy)
         }
     }
 
-    /** Toma una muestra de las series cada 200 ms para las gráficas de la pantalla Ver. */
+    /**
+     * Toma una muestra de las gráficas en vivo cada 50 ms (20 Hz). El repintado y los textos se
+     * actualizan cada dos muestras (10 Hz) para no redibujar seis gráficas veinte veces por segundo.
+     */
     private val samplerRunnable = object : Runnable {
         override fun run() {
             if (!samplerActive) return
             // Solo se muestrean las gráficas cuando la pantalla Ver está visible en modo Gráficas.
-            if (currentScreen == SCREEN_VIEW && viewMode == VIEW_MODE_CHART && ::chartRoll.isInitialized) {
+            if (currentScreen == SCREEN_VIEW && viewMode == VIEW_MODE_CHART && liveChartBindings.isNotEmpty()) {
                 val time = SystemClock.elapsedRealtime()
-                chartRoll.addSample(time, listOf(roll, pitch))
-                chartSpeed.addSample(time, listOf(if (latestSpeedKmh >= 0f) latestSpeedKmh else Float.NaN))
-                updateViewScreen()
+                sampleLiveCharts(time)
+                samplerTicks++
+                if (samplerTicks >= CHART_REFRESH_TICKS) {
+                    samplerTicks = 0
+                    invalidateLiveCharts()
+                    updateViewScreen()
+                }
             }
             handler.postDelayed(this, SAMPLE_INTERVAL_MS)
         }
@@ -430,6 +478,11 @@ class MainActivity : Activity() {
                         applyGpsFix(lat, lon, intent.getFloatExtra("speed", -1f), intent.getFloatExtra("accuracy", -1f))
                     }
                 }
+                RideRecorderService.ACTION_RECORDING_ERROR -> {
+                    val message = intent.getStringExtra("message")
+                        ?: "No se pudo escribir la ruta en el almacenamiento."
+                    toast(message)
+                }
                 RideRecorderService.ACTION_RECORDING_CHANGED -> {
                     isRecording = intent.getBooleanExtra("recording", false)
                     recordingActive = isRecording
@@ -450,6 +503,17 @@ class MainActivity : Activity() {
                     updateRideButton()
                     refreshRides()
                     updateGpsSection()
+                }
+                LocationManager.PROVIDERS_CHANGED_ACTION -> {
+                    // Si el usuario apaga o enciende el GPS desde los ajustes rápidos, se refresca el estado.
+                    if (!isGpsProviderEnabled()) {
+                        stopLiveGps()
+                        if (!isRecording) clearGpsState()
+                    } else if (resumed) {
+                        startLiveGps()
+                    }
+                    updateGpsSection()
+                    refreshMetrics()
                 }
             }
         }
@@ -576,14 +640,16 @@ class MainActivity : Activity() {
         sensorSource = if (prefs.getString(KEY_SENSOR_SOURCE, "ble") == "phone") {
             SENSOR_SOURCE_PHONE
         } else SENSOR_SOURCE_BLE
+        phoneMount = prefs.getInt(KEY_PHONE_MOUNT, PHONE_MOUNT_FLAT_FRONT)
+            .coerceIn(PHONE_MOUNT_FLAT_FRONT, PHONE_MOUNT_UPRIGHT_FORWARD)
         riderBike = prefs.getString(KEY_RIDER_BIKE, "")?.trim().orEmpty()
         maxLeanAngleDeg = prefs.getFloat(KEY_MAX_LEAN_ANGLE, 45f).coerceIn(1f, 60f)
         wtConfigRateHz = prefs.getInt(KEY_WT_RATE_HZ, 10).let { if (it == 20 || it == 50) it else 10 }
         wtConfigAxis6 = prefs.getBoolean(KEY_WT_AXIS6, false)
         wtConfigContentMask = prefs.getInt(KEY_WT_CONTENT, 0x07)
-        rollOffsetDeg = prefs.getFloat(KEY_ROLL_OFFSET, 0f)
-        pitchOffsetDeg = prefs.getFloat(KEY_PITCH_OFFSET, 0f)
+        loadOffsetsForSource()
         loadThresholds()
+        loadVisibleLiveCharts()
         @Suppress("DEPRECATION")
         window.statusBarColor = background
         @Suppress("DEPRECATION")
@@ -618,9 +684,12 @@ class MainActivity : Activity() {
         super.onResume()
         resumed = true
         syncRecordingState()
+        // Si el GPS del sistema está apagado y no se graba, no debe quedar una velocidad antigua.
+        if (!isRecording && !isGpsProviderEnabled()) clearGpsState()
         updateGpsSection()
         startLiveGps()
         updateSamplerState()
+        refreshMetrics()
         if (sensorSource == SENSOR_SOURCE_PHONE) ensurePhoneSensors()
     }
 
@@ -643,6 +712,19 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // La telemetría IMU depende de esta Activity: si se destruye, se cierra la grabación con ella.
+        if (isRecording || RideRecorderService.isRunning) {
+            try {
+                startService(
+                    Intent(this, RideRecorderService::class.java)
+                        .setAction(RideRecorderService.ACTION_STOP)
+                )
+            } catch (_: Exception) { }
+        }
+        comparisonDialog?.dismiss()
+        comparisonDialog = null
+        ++routesCompareToken
+        ++analysisCompareToken
         stopPhoneSensors()
         stopSampler()
         stopLiveGps()
@@ -996,20 +1078,29 @@ class MainActivity : Activity() {
                         "En Configuración → RIDER guarda tu nombre, moto y ángulo máximo de inclinación " +
                             "(marca roja del medidor).\n\n" +
                             "En Configuración → SENSOR elige el origen de datos: WT901 · BLE o Teléfono. " +
-                            "Si usas el WT901, conéctalo y pulsa «Poner a 0» con la moto recta para nivelar roll y pitch."
+                            "Con la moto recta pulsa «Poner a 0» para nivelar roll y pitch; la referencia se " +
+                            "guarda por separado para el WT901 y para el teléfono.\n\n" +
+                            "Si usas el Teléfono, indica en «Postura del móvil» cómo va montado (plano al frente, " +
+                            "plano hacia ti, paisaje o vertical). Así el PITCH es siempre el cabeceo de la moto " +
+                            "y la inclinación lateral el roll, aunque el móvil vaya de pie en un soporte."
                     ))
                     content.addView(infoHeading("2. Inicio"))
                     content.addView(infoParagraph(
                         "El medidor muestra la inclinación (roll) y la columna izquierda el PITCH " +
-                            "(+ arriba / − abajo). La brújula muestra el rumbo magnético.\n\n" +
+                            "(+ arriba / − abajo).\n\n" +
+                            "La brújula muestra el rumbo magnético en grados: la punta roja es el norte y gira " +
+                            "en sentido contrario al rumbo, como una brújula física.\n\n" +
                             "Los iconos de arriba a la derecha cambian el origen de datos; el icono de diana " +
                             "pone a 0 la referencia y borra los máximos alcanzados.\n\n" +
                             "La barra inferior muestra el tiempo y el botón Guardar Ruta / Detener."
                     ))
                     content.addView(infoHeading("3. Ver"))
                     content.addView(infoParagraph(
-                        "En Ver → Gráficas se muestran inclinación (roll/pitch) y velocidad GPS en ventanas " +
-                            "de 15, 30 o 60 s. En Texto se ven todas las lecturas en tiempo real."
+                        "En Ver → Gráficas se muestran las series en vivo en ventanas de 15, 30 o 60 s: " +
+                            "Inclinación (Roll y Pitch), Velocidad GPS, A. lateral, Vibración y, opcionalmente, " +
+                            "Acelerómetro y Giroscopio. Con «Elegir gráficas» activas o desactivas cuáles se ven; " +
+                            "«Pausar» congela las gráficas y el arrastre, el zoom con dos dedos y el doble toque " +
+                            "permiten revisar el historial. En Texto se ven todas las lecturas en tiempo real."
                     ))
                     content.addView(infoHeading("4. Rutas"))
                     content.addView(infoParagraph(
@@ -1021,7 +1112,8 @@ class MainActivity : Activity() {
                     content.addView(infoParagraph(
                         "Pulsa Guardar Ruta para iniciar la grabación (requiere permiso de ubicación y GPS activo). " +
                             "El anillo del tiempo indica el estado: verde listo, gris no funcional, rojo grabando. " +
-                            "La grabación continúa en segundo plano con la pantalla apagada."
+                            "La grabación continúa en segundo plano con la pantalla apagada, pero se detiene si " +
+                            "cierras la app con Atrás o retiras la tarea, porque el IMU depende de la pantalla activa."
                     ))
                 }
                 3 -> {
@@ -1061,7 +1153,16 @@ class MainActivity : Activity() {
                 5 -> {
                     content.addView(infoHeading("Versión instalada: $version"))
                     content.addView(infoParagraph(
-                        "V-1.2\n" +
+                        "V-1.3\n" +
+                            "• Gráficas en vivo a 20 Hz: Inclinación (±90° con la inclinación máxima del rider), Velocidad GPS, A. lateral, Vibración, Acelerómetro y Giroscopio.\n" +
+                            "• Selector de gráficas visibles, pausa, arrastre y zoom sobre 125 s de historial, doble toque para volver al directo y eje de tiempo relativo.\n" +
+                            "• Valores actuales con color por serie y avisos si no hay sensor o señal GPS.\n" +
+                            "• Grabación detenida también al salir con Atrás o retirar la tarea, y aviso si falla la escritura del CSV.\n" +
+                            "• GPS filtrado por precisión (≤30 m) y frescura (5 s): velocidad coherente, «—» sin fix fiable y rumbo solo con fixes válidos.\n" +
+                            "• Comparativa de rutas independiente desde Rutas y gráficas de rutas largas sin huecos.\n" +
+                            "• Una fila IMU por muestra, dt ampliado a 1 s, vibración como evento propio y correcciones de permisos.\n" +
+                            "• Sensores del teléfono: postura de montaje seleccionable (plano, paisaje o vertical) con pitch y roll remapeados a los ejes de la moto, nivelación guardada por fuente y brújula con la aguja del norte girando en el sentido correcto.\n\n" +
+                            "V-1.2\n" +
                             "• Gráficas de ruta: cursor de lectura, eje de tiempo y estadísticas de ventana y ruta.\n" +
                             "• Mini-mapa navegable, presets de ventana, doble toque y vista ampliada sincronizada.\n" +
                             "• Inclinación con Roll y Pitch, curvas sombreadas y velocidad con límite y marcas de acelerada/frenada.\n" +
@@ -1368,33 +1469,34 @@ class MainActivity : Activity() {
         }
         chartsContainer.addView(windowRow, topMargin(18))
 
-        chartRoll = TimeSeriesChartView(this).apply {
-            configure(
-                listOf(TimeSeriesChartView.Series("Roll", lime), TimeSeriesChartView.Series("Pitch", cyan)),
-                decimals = 0,
-                fixedMin = -60f,
-                fixedMax = 60f
-            )
-            windowSeconds = chartWindowSeconds
+        // Controles de las gráficas en vivo: pausar/reanudar y elegir cuáles se muestran.
+        val controlsRow = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(10), dp(4), 0)
         }
-        chartRollValue = buildChartCard(
-            chartsContainer, "INCLINACIÓN", "±60°", chartRoll,
-            listOf("Roll" to lime, "Pitch" to cyan), "Roll — · Pitch —"
-        )
+        chartPauseButton = text("Pausar", 11, secondary, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            isClickable = true
+            background = pressable(Color.rgb(21, 28, 34), 100, Color.rgb(43, 53, 62))
+            setOnClickListener { toggleLiveChartsPaused() }
+        }
+        controlsRow.addView(chartPauseButton)
+        controlsRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        chartPickerButton = text("Elegir gráficas", 11, secondary, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            isClickable = true
+            background = pressable(Color.rgb(21, 28, 34), 100, Color.rgb(43, 53, 62))
+            setOnClickListener { showLiveChartPicker() }
+        }
+        controlsRow.addView(chartPickerButton)
+        chartsContainer.addView(controlsRow, topMargin(8))
 
-        chartSpeed = TimeSeriesChartView(this).apply {
-            configure(
-                listOf(TimeSeriesChartView.Series("Velocidad", lime)),
-                decimals = 0,
-                zeroBase = true,
-                minSpan = 10f
-            )
-            windowSeconds = chartWindowSeconds
-        }
-        chartSpeedValue = buildChartCard(
-            chartsContainer, "VELOCIDAD GPS", "km/h", chartSpeed,
-            listOf("Velocidad" to lime), "—"
-        )
+        liveChartBindings.clear()
+        LiveChart.entries.forEach { buildLiveChartCard(it) }
+        updateLiveChartReferences()
+        applyLiveChartVisibility(clearNewlyShown = false)
         content.addView(chartsContainer)
 
         // --- Modo texto ---
@@ -1412,6 +1514,65 @@ class MainActivity : Activity() {
         return content
     }
 
+    /** Crea la tarjeta de una gráfica en vivo con su configuración, leyenda y valores iniciales. */
+    private fun buildLiveChartCard(id: LiveChart) {
+        val chart = TimeSeriesChartView(this).apply {
+            when (id) {
+                LiveChart.INCLINATION -> configure(
+                    listOf(TimeSeriesChartView.Series("Roll", lime), TimeSeriesChartView.Series("Pitch", cyan)),
+                    decimals = 0,
+                    fixedMin = -90f,
+                    fixedMax = 90f
+                )
+                LiveChart.SPEED -> configure(
+                    listOf(TimeSeriesChartView.Series("Velocidad", lime)),
+                    decimals = 0,
+                    zeroBase = true,
+                    minSpan = 10f
+                )
+                LiveChart.LATERAL -> configure(
+                    listOf(TimeSeriesChartView.Series("A. lateral", violet)),
+                    decimals = 2,
+                    symmetric = true,
+                    minSpan = 0.2f
+                )
+                LiveChart.VIBRATION -> configure(
+                    listOf(TimeSeriesChartView.Series("Vibración", warning)),
+                    decimals = 3,
+                    zeroBase = true,
+                    minSpan = 0.1f
+                )
+                LiveChart.ACCEL -> configure(
+                    listOf(TimeSeriesChartView.Series("Módulo", cyan)),
+                    decimals = 2,
+                    zeroBase = true,
+                    minSpan = 0.5f
+                )
+                LiveChart.GYRO -> configure(
+                    listOf(TimeSeriesChartView.Series("Gz", lime)),
+                    decimals = 0,
+                    symmetric = true,
+                    minSpan = 20f
+                )
+            }
+            windowSeconds = chartWindowSeconds
+            onLiveViewChanged = { frozen -> onLiveChartInteraction(frozen) }
+        }
+        val legend: List<Pair<String, Int>> = when (id) {
+            LiveChart.INCLINATION -> listOf("Roll" to lime, "Pitch" to cyan)
+            LiveChart.SPEED -> listOf("Velocidad GPS" to lime)
+            LiveChart.LATERAL -> listOf("A. lateral" to violet)
+            LiveChart.VIBRATION -> listOf("RMS 500 ms" to warning)
+            LiveChart.ACCEL -> listOf("Módulo |a|" to cyan)
+            LiveChart.GYRO -> listOf("Gz · guiñada" to lime)
+        }
+        val initial = if (id == LiveChart.INCLINATION) "Roll — · Pitch —" else "—"
+        val parts = buildChartCard(chartsContainer, id.title, id.unit, chart, legend, initial)
+        liveChartBindings.add(LiveChartBinding(id, parts.card, chart, parts.value))
+    }
+
+    private fun liveChartBinding(id: LiveChart): LiveChartBinding? = liveChartBindings.firstOrNull { it.id == id }
+
     private fun buildChartCard(
         parent: LinearLayout,
         title: String,
@@ -1419,7 +1580,7 @@ class MainActivity : Activity() {
         chart: TimeSeriesChartView,
         legend: List<Pair<String, Int>>,
         initialValue: String
-    ): TextView {
+    ): ChartCardParts {
         val chartCard = card().apply { setPadding(dp(16), dp(14), dp(12), dp(12)) }
         val titleRow = row().apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -1459,7 +1620,7 @@ class MainActivity : Activity() {
         }
         chartCard.addView(legendRow)
         parent.addView(chartCard, topMargin(10))
-        return currentValue
+        return ChartCardParts(chartCard, currentValue)
     }
 
     private fun buildSettingsContent(): LinearLayout {
@@ -1565,6 +1726,7 @@ class MainActivity : Activity() {
                     .putFloat(KEY_MAX_LEAN_ANGLE, cleanAngle)
                     .apply()
                 if (::gauge.isInitialized) gauge.setMaxLeanAngle(cleanAngle)
+                updateLiveChartReferences()
                 refreshRoutesScreen()
                 toast("Rider guardado · ${if (bike.isBlank()) "sin moto" else bike} · inclinación máx. ${angleText}°")
             }
@@ -1606,6 +1768,28 @@ class MainActivity : Activity() {
         sensorCard.addView(sourceTabs, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(8)
         })
+        // Postura de montaje del móvil: solo se muestra cuando la fuente es Teléfono.
+        phoneMountBlock = column().apply {
+            visibility = if (sensorSource == SENSOR_SOURCE_PHONE) View.VISIBLE else View.GONE
+        }
+        phoneMountBlock.addView(text("POSTURA DEL MÓVIL", 10, secondary, true, tracking = 0.12f).apply {
+            setPadding(0, dp(14), 0, 0)
+        })
+        phoneMountButton = text("", 12, ink, true).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = pressable(Color.rgb(19, 25, 31), 12, strokeColor = stroke)
+            isClickable = true
+            setOnClickListener { showPhoneMountDialog() }
+        }
+        phoneMountBlock.addView(phoneMountButton, topMargin(6))
+        phoneMountHint = text("", 10, muted).apply {
+            setPadding(0, dp(6), 0, 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        phoneMountBlock.addView(phoneMountHint)
+        sensorCard.addView(phoneMountBlock)
+        updatePhoneMountUi()
         connectionValue = text("Desconectado", 17, ink, true).apply { setPadding(0, dp(14), 0, dp(4)) }
         sensorCard.addView(connectionValue)
         connectedDeviceValue = text("Ninguno", 10, muted, mono = true).apply { setPadding(0, 0, 0, dp(4)) }
@@ -1658,7 +1842,7 @@ class MainActivity : Activity() {
         }
         levelRow.addView(resetLevelButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginStart = dp(8) })
         sensorCard.addView(levelRow)
-        sensorCard.addView(text("Usa \"Poner a 0\" con la moto recta y el sensor montado para compensar una instalación no nivelada.", 10, muted).apply {
+        sensorCard.addView(text("Usa \"Poner a 0\" con la moto recta y el sensor o el móvil ya montados. La referencia se guarda por separado para el WT901 y para el teléfono.", 10, muted).apply {
             setPadding(0, dp(8), 0, 0)
             setLineSpacing(dp(2).toFloat(), 1f)
         })
@@ -2071,7 +2255,7 @@ class MainActivity : Activity() {
 
         rideButton = button("Guardar Ruta", lime, background).apply {
             textSize = 14f
-            setOnClickListener { ensurePermissions(if (isRecording) ACTION_STOP else ACTION_START) }
+            setOnClickListener { onRideButtonClick() }
         }
         dock.addView(rideButton, LinearLayout.LayoutParams(dp(150), dp(54)))
         return dock
@@ -2172,7 +2356,20 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------------------------------------
 
     private fun showScreen(screen: Int, animate: Boolean = true) {
+        val previousScreen = currentScreen
         currentScreen = screen
+        if (screen == SCREEN_VIEW && previousScreen != SCREEN_VIEW) {
+            // Entrar en Ver empieza con las gráficas limpias y siguiendo el reloj.
+            liveChartsPaused = false
+            resetChartStream()
+            liveChartBindings.forEach { it.chart.resumeLive() }
+            updatePauseButton()
+        } else if (previousScreen == SCREEN_VIEW && screen != SCREEN_VIEW) {
+            // Al salir se abandona la pausa para que la próxima visita arranque en directo.
+            liveChartsPaused = false
+            liveChartBindings.forEach { it.chart.resumeLive() }
+            updatePauseButton()
+        }
         if (::bottomDock.isInitialized) {
             bottomDock.visibility = if (screen == SCREEN_HOME) View.VISIBLE else View.GONE
         }
@@ -2239,13 +2436,19 @@ class MainActivity : Activity() {
         }
 
     private fun setViewMode(mode: Int) {
+        val previousMode = viewMode
         viewMode = mode
         if (!::chartsContainer.isInitialized) return
         chartsContainer.visibility = if (mode == VIEW_MODE_CHART) View.VISIBLE else View.GONE
         textContainer.visibility = if (mode == VIEW_MODE_TEXT) View.VISIBLE else View.GONE
         styleSegment(chartModeButton, mode == VIEW_MODE_CHART)
         styleSegment(textModeButton, mode == VIEW_MODE_TEXT)
-        if (mode == VIEW_MODE_TEXT) refreshTextView()
+        if (mode == VIEW_MODE_TEXT) {
+            refreshTextView()
+        } else if (previousMode != VIEW_MODE_CHART && !liveChartsPaused) {
+            // Volver a Gráficas limpia los buffers para no arrastrar el hueco del modo Texto.
+            resetChartStream()
+        }
         updateSamplerState()
     }
 
@@ -2388,7 +2591,10 @@ class MainActivity : Activity() {
             toast("Detén la grabación antes de cambiar el origen de datos.")
             return
         }
+        // Cada fuente guarda su propia nivelación: la del WT901 no debe desplazar al teléfono.
+        persistOffsetsForSource()
         sensorSource = source
+        loadOffsetsForSource()
         prefs.edit().putString(KEY_SENSOR_SOURCE, if (source == SENSOR_SOURCE_PHONE) "phone" else "ble").apply()
         if (source == SENSOR_SOURCE_PHONE) {
             if (isScanning) {
@@ -2442,6 +2648,10 @@ class MainActivity : Activity() {
         if (::filterSwitch.isInitialized) {
             (filterSwitch.parent as? View)?.visibility = if (phone) View.GONE else View.VISIBLE
         }
+        if (::phoneMountBlock.isInitialized) {
+            phoneMountBlock.visibility = if (phone) View.VISIBLE else View.GONE
+        }
+        updatePhoneMountUi()
     }
 
     /** Muestra solo el submenú seleccionado dentro de Configuración. */
@@ -2456,9 +2666,7 @@ class MainActivity : Activity() {
 
     private fun setChartWindow(seconds: Int) {
         chartWindowSeconds = seconds
-        if (!::chartRoll.isInitialized) return
-        chartRoll.windowSeconds = seconds
-        chartSpeed.windowSeconds = seconds
+        for (binding in liveChartBindings) binding.chart.windowSeconds = seconds
         windowButtons.forEach { chip ->
             val active = (chip.tag as? Int) == seconds
             chip.background = if (active) {
@@ -2470,15 +2678,312 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Añade una muestra (20 Hz) a cada gráfica visible con los valores actuales. */
+    private fun sampleLiveCharts(time: Long) {
+        val imuOnline = liveImuOnline()
+        chartSmoothRoll = smoothChartAngle(chartSmoothRoll, if (imuOnline) roll else Float.NaN)
+        chartSmoothPitch = smoothChartAngle(chartSmoothPitch, if (imuOnline) pitch else Float.NaN)
+        val speed = currentSpeedKmh()
+        val lateral = if (imuOnline) liveLateralG else Float.NaN
+        val vibration = if (imuOnline) liveVibrationG else Float.NaN
+        val accel = if (imuOnline) liveAccelG else Float.NaN
+        val gyro = if (imuOnline) gz else Float.NaN
+        for (binding in liveChartBindings) {
+            if (binding.card.visibility != View.VISIBLE) continue
+            val values: List<Float> = when (binding.id) {
+                LiveChart.INCLINATION -> listOf(chartSmoothRoll, chartSmoothPitch)
+                LiveChart.SPEED -> listOf(speed)
+                LiveChart.LATERAL -> listOf(lateral)
+                LiveChart.VIBRATION -> listOf(vibration)
+                LiveChart.ACCEL -> listOf(accel)
+                LiveChart.GYRO -> listOf(gyro)
+            }
+            binding.chart.addSample(time, values, invalidate = false)
+        }
+    }
+
+    /** True si la fuente IMU activa (WT901 o sensores del teléfono) está enlazada. */
+    private fun liveImuOnline(): Boolean =
+        if (sensorSource == SENSOR_SOURCE_PHONE) phoneSensorsActive else channelActive
+
+    /** Suavizado exponencial solo para el trazo de inclinación; NaN reinicia el filtro. */
+    private fun smoothChartAngle(previous: Float, raw: Float): Float {
+        if (!raw.isFinite()) return Float.NaN
+        return if (previous.isFinite()) previous + (raw - previous) * CHART_SMOOTH_ALPHA else raw
+    }
+
+    /** Repinta las gráficas visibles tras acumular muestras sin invalidar en cada una. */
+    private fun invalidateLiveCharts() {
+        for (binding in liveChartBindings) {
+            if (binding.card.visibility == View.VISIBLE) binding.chart.invalidate()
+        }
+    }
+
+    /** Vacía los buffers de las gráficas y reinicia el suavizado de dibujo. */
+    private fun resetChartStream() {
+        liveChartBindings.forEach { it.chart.clear() }
+        chartSmoothRoll = Float.NaN
+        chartSmoothPitch = Float.NaN
+        samplerTicks = 0
+    }
+
+    /** Pausa manual: congela todas las gráficas en el mismo instante y detiene el muestreo. */
+    private fun pauseLiveChartsFromUser() {
+        if (liveChartsPaused || liveChartBindings.isEmpty()) return
+        liveChartsPaused = true
+        stopSampler()
+        val now = SystemClock.elapsedRealtime()
+        liveChartBindings.forEach { it.chart.pauseLive(now) }
+        updatePauseButton()
+        invalidateLiveCharts()
+    }
+
+    private fun resumeLiveChartsFromUser() {
+        if (!liveChartsPaused) return
+        liveChartsPaused = false
+        resumeChartsAndSampler()
+    }
+
+    private fun toggleLiveChartsPaused() {
+        if (liveChartsPaused) resumeLiveChartsFromUser() else pauseLiveChartsFromUser()
+    }
+
+    /** Reanuda el muestreo tras una pausa, limpiando los buffers para no arrastrar el hueco. */
+    private fun resumeChartsAndSampler() {
+        resetChartStream()
+        liveChartBindings.forEach { it.chart.resumeLive() }
+        updatePauseButton()
+        updateSamplerState()
+        updateViewScreen()
+    }
+
+    /**
+     * Un gesto sobre una gráfica (arrastrar, pellizcar o doble toque) congela o reanuda todas a la
+     * vez: si la pausa fuese solo visual, las demás dejarían de recibir muestras y quedarían obsoletas.
+     */
+    private fun onLiveChartInteraction(frozen: Boolean) {
+        if (frozen) {
+            if (liveChartsPaused) return
+            liveChartsPaused = true
+            stopSampler()
+            val now = SystemClock.elapsedRealtime()
+            liveChartBindings.forEach { it.chart.pauseLive(now) }
+            updatePauseButton()
+        } else if (liveChartsPaused) {
+            liveChartsPaused = false
+            resumeChartsAndSampler()
+        }
+    }
+
+    /** Refleja el estado de pausa en el botón Pausar / Reanudar sin recrear fondos en cada refresco. */
+    private fun updatePauseButton() {
+        if (!::chartPauseButton.isInitialized) return
+        val target = if (liveChartsPaused) "Reanudar" else "Pausar"
+        if (chartPauseButton.text.toString() == target) return
+        chartPauseButton.text = target
+        if (liveChartsPaused) {
+            chartPauseButton.setTextColor(lime)
+            chartPauseButton.background = pressable(
+                Color.argb(42, 190, 245, 75), 100, Color.argb(120, 190, 245, 75)
+            )
+        } else {
+            chartPauseButton.setTextColor(secondary)
+            chartPauseButton.background = pressable(Color.rgb(21, 28, 34), 100, Color.rgb(43, 53, 62))
+        }
+    }
+
+    /** Lee de preferencias las gráficas activas; si no hay ninguna válida, usa las cuatro principales. */
+    private fun loadVisibleLiveCharts() {
+        activeLiveCharts.clear()
+        val saved = prefs.getString(KEY_VIEW_CHARTS, DEFAULT_VIEW_CHARTS).orEmpty()
+        val ids = saved.split(',').map { it.trim() }.toSet()
+        for (chart in LiveChart.entries) {
+            if (chart.id in ids) activeLiveCharts.add(chart.id)
+        }
+        if (activeLiveCharts.isEmpty()) {
+            val defaults = DEFAULT_VIEW_CHARTS.split(',').toSet()
+            for (chart in LiveChart.entries) {
+                if (chart.id in defaults) activeLiveCharts.add(chart.id)
+            }
+        }
+    }
+
+    /** Muestra u oculta cada tarjeta según las gráficas activas; opcionalmente limpia las recién activadas. */
+    private fun applyLiveChartVisibility(clearNewlyShown: Boolean) {
+        for (binding in liveChartBindings) {
+            val show = binding.id.id in activeLiveCharts
+            if (show && clearNewlyShown && binding.card.visibility != View.VISIBLE) binding.chart.clear()
+            binding.card.visibility = if (show) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun applySelectedLiveCharts(selected: Set<String>) {
+        activeLiveCharts.clear()
+        for (chart in LiveChart.entries) {
+            if (chart.id in selected) activeLiveCharts.add(chart.id)
+        }
+        prefs.edit().putString(KEY_VIEW_CHARTS, activeLiveCharts.joinToString(",")).apply()
+        applyLiveChartVisibility(clearNewlyShown = true)
+        updateViewScreen()
+    }
+
+    /** Diálogo para elegir qué gráficas se muestran en «Ver → Gráficas». */
+    private fun showLiveChartPicker() {
+        val entries = LiveChart.entries
+        val labels = entries.map { it.label }.toTypedArray()
+        val selected = activeLiveCharts.toMutableSet()
+        val checked = BooleanArray(entries.size) { entries[it].id in activeLiveCharts }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Gráficas visibles")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                val id = entries[which].id
+                if (isChecked) selected.add(id) else selected.remove(id)
+            }
+            .setPositiveButton("Aplicar", null)
+            .setNegativeButton("Cancelar", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (selected.isEmpty()) {
+                    toast("Mantén al menos una gráfica activa.")
+                    return@setOnClickListener
+                }
+                applySelectedLiveCharts(selected)
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    /** Actualiza las líneas de referencia: inclinación máxima del rider y umbral de vibración. */
+    private fun updateLiveChartReferences() {
+        if (liveChartBindings.isEmpty()) return
+        val lean = maxLeanAngleDeg
+        val leanText = if (lean % 1f == 0f) lean.toInt().toString() else String.format(Locale.US, "%.1f", lean)
+        val leanColor = Color.argb(190, 255, 190, 80)
+        val vibration = evalThresholds.vibrationHighG
+        val vibrationText = String.format(Locale.getDefault(), "%.2f", vibration)
+        for (binding in liveChartBindings) {
+            when (binding.id) {
+                LiveChart.INCLINATION -> binding.chart.referenceLines = listOf(
+                    TimeSeriesChartView.ReferenceLine(lean, leanColor, "máx +$leanText°"),
+                    TimeSeriesChartView.ReferenceLine(-lean, leanColor, "máx -$leanText°")
+                )
+                LiveChart.VIBRATION -> binding.chart.referenceLines = listOf(
+                    TimeSeriesChartView.ReferenceLine(vibration, warning, "umbral $vibrationText g")
+                )
+                else -> binding.chart.referenceLines = emptyList()
+            }
+        }
+    }
+
+    /** Texto con color por serie para la línea de valor actual de las tarjetas. */
+    private fun coloredSeriesText(vararg parts: Pair<String, Int>): CharSequence {
+        val builder = SpannableStringBuilder()
+        for ((value, color) in parts) {
+            val start = builder.length
+            builder.append(value)
+            builder.setSpan(ForegroundColorSpan(color), start, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return builder
+    }
+
+    private fun mutedLabel(value: String): CharSequence =
+        SpannableStringBuilder(value).apply {
+            setSpan(ForegroundColorSpan(muted), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+
+    /** Texto de la gráfica cuando aún no hay datos dibujables (sin sensor, sin GPS...). */
+    private fun refreshLiveChartHints(imuOnline: Boolean) {
+        for (binding in liveChartBindings) {
+            val hint = when (binding.id) {
+                LiveChart.SPEED -> when {
+                    !hasLocationPermission() -> "Sin permiso de ubicación"
+                    !isGpsProviderEnabled() -> "GPS desactivado"
+                    else -> "Sin señal GPS"
+                }
+                else -> if (imuOnline) "Esperando datos…" else "Esperando sensor…"
+            }
+            if (binding.chart.emptyText != hint) binding.chart.emptyText = hint
+        }
+    }
+
+    /** Valores actuales de cada tarjeta, con color por serie y el máximo visible en velocidad. */
+    private fun updateLiveChartValues(imuOnline: Boolean) {
+        for (binding in liveChartBindings) {
+            if (binding.card.visibility != View.VISIBLE) continue
+            binding.value.text = when (binding.id) {
+                LiveChart.INCLINATION -> if (!imuOnline) {
+                    mutedLabel("—")
+                } else {
+                    coloredSeriesText(
+                        "Roll ${formatAngle(roll)}" to lime,
+                        " · Pitch ${formatAngle(pitch)}" to cyan
+                    )
+                }
+                LiveChart.SPEED -> {
+                    val speed = currentSpeedKmh()
+                    if (speed.isNaN()) {
+                        mutedLabel("—")
+                    } else {
+                        val max = binding.chart.windowStats()?.maxValue
+                        val main = String.format(Locale.getDefault(), "%.1f km/h", speed)
+                        val extra = if (max != null && max.isFinite() && max > 0.05f) {
+                            String.format(Locale.getDefault(), " · máx %.0f", max)
+                        } else ""
+                        coloredSeriesText(main to lime, extra to secondary)
+                    }
+                }
+                LiveChart.LATERAL -> {
+                    val lateral = liveLateralG
+                    if (!imuOnline || !lateral.isFinite()) {
+                        mutedLabel("—")
+                    } else {
+                        val valueText = String.format(Locale.getDefault(), "%+.2f g", lateral)
+                        coloredSeriesText(valueText to violet)
+                    }
+                }
+                LiveChart.VIBRATION -> {
+                    val vibration = liveVibrationG
+                    if (!imuOnline || !vibration.isFinite()) {
+                        mutedLabel("—")
+                    } else {
+                        val valueText = String.format(Locale.getDefault(), "%.3f g", vibration)
+                        val limitText = String.format(Locale.getDefault(), " · umbral %.2f g", evalThresholds.vibrationHighG)
+                        coloredSeriesText(valueText to warning, limitText to muted)
+                    }
+                }
+                LiveChart.ACCEL -> {
+                    val accel = liveAccelG
+                    if (!imuOnline || !accel.isFinite()) {
+                        mutedLabel("—")
+                    } else {
+                        val valueText = String.format(Locale.getDefault(), "%.2f g", accel)
+                        coloredSeriesText(valueText to cyan)
+                    }
+                }
+                LiveChart.GYRO -> {
+                    val gyro = gz
+                    if (!imuOnline || !gyro.isFinite()) {
+                        mutedLabel("—")
+                    } else {
+                        val valueText = String.format(Locale.getDefault(), "%+.0f °/s", gyro)
+                        coloredSeriesText(valueText to lime)
+                    }
+                }
+            }
+        }
+    }
+
     /** Actualiza los valores actuales de las tarjetas de gráficas y, si toca, la tabla de texto. */
     private fun updateViewScreen() {
         if (currentScreen != SCREEN_VIEW) return
-        if (!::chartRollValue.isInitialized) return
-        chartRollValue.text = "Roll ${formatAngle(roll)} · Pitch ${formatAngle(pitch)}"
-        chartSpeedValue.text =
-            if (latestSpeedKmh < 0f) "—"
-            else String.format(Locale.getDefault(), "%.1f km/h", latestSpeedKmh)
-        if (currentScreen == SCREEN_VIEW && viewMode == VIEW_MODE_TEXT) refreshTextView()
+        if (liveChartBindings.isEmpty()) return
+        val imuOnline = liveImuOnline()
+        refreshLiveChartHints(imuOnline)
+        updateLiveChartValues(imuOnline)
+        updatePauseButton()
+        if (viewMode == VIEW_MODE_TEXT) refreshTextView()
     }
 
     /** Construye la tabla de texto monoespaciada con todas las lecturas. */
@@ -2499,9 +3004,11 @@ class MainActivity : Activity() {
             else -> "—"
         }
         val deviceAddress = if (deviceLinked) connectedDeviceAddress?.takeIf { it.isNotBlank() } ?: "—" else "—"
+        val fresh = gpsFixFresh()
         val fix = if (latestGps.isEmpty()) "—" else latestGps.replace("\n", ", ")
-        val acc = if (latestAccuracy >= 0f) String.format(Locale.US, "± %.0f m", latestAccuracy) else "—"
-        val speed = if (latestSpeedKmh < 0f) "—" else String.format(Locale.US, "%.1f km/h", latestSpeedKmh)
+        val acc = if (fresh && latestAccuracy >= 0f) String.format(Locale.US, "± %.0f m", latestAccuracy) else "—"
+        val speedKmh = currentSpeedKmh()
+        val speed = if (speedKmh.isNaN()) "—" else String.format(Locale.US, "%.1f km/h", speedKmh)
         val pressure = if (pressurePa < 0) "—" else "$pressurePa Pa"
         viewTextValue.text = buildString {
             appendLine("SENSOR")
@@ -2557,16 +3064,18 @@ class MainActivity : Activity() {
         false
     }
 
+    private fun openLocationSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+        } catch (_: Exception) {
+            toast("Abre los ajustes de ubicación del móvil.")
+        }
+    }
+
     private fun onGpsButtonClick() {
         when {
             !hasLocationPermission() -> ensurePermissions(ACTION_GPS)
-            !isGpsProviderEnabled() -> {
-                try {
-                    startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-                } catch (_: Exception) {
-                    toast("Abre los ajustes de ubicación del móvil.")
-                }
-            }
+            !isGpsProviderEnabled() -> openLocationSettings()
             else -> toast("La ubicación del sistema ya está activa.")
         }
     }
@@ -2590,7 +3099,9 @@ class MainActivity : Activity() {
             }
         } else {
             stopLiveGps()
+            if (!isRecording) clearGpsState()
             updateGpsSection()
+            refreshMetrics()
         }
     }
 
@@ -2627,8 +3138,36 @@ class MainActivity : Activity() {
         try { locationManager.removeUpdates(liveLocationListener) } catch (_: Exception) { }
     }
 
+    /** True solo si el último fix GPS aceptado sigue siendo reciente. */
+    private fun gpsFixFresh(): Boolean {
+        val last = lastFixElapsed
+        return last > 0L && SystemClock.elapsedRealtime() - last <= GpsQuality.MAX_AGE_MS
+    }
+
+    /** Velocidad GPS actual en km/h, o NaN si no hay fix fresco y fiable. */
+    private fun currentSpeedKmh(): Float {
+        if (!gpsFixFresh()) return Float.NaN
+        val accuracy = latestAccuracy
+        val speed = latestSpeedKmh
+        if (!accuracy.isFinite() || accuracy < 0f || accuracy > GpsQuality.MAX_ACCURACY_M) return Float.NaN
+        return if (speed.isFinite() && speed >= 0f) speed else Float.NaN
+    }
+
+    /** Borra la última posición/velocidad GPS para no mostrar datos caducados. */
+    private fun clearGpsState() {
+        latestSpeedKmh = -1f
+        latestAccuracy = -1f
+        latestGps = ""
+        gpsBearing = Float.NaN
+        gpsPreviousLat = Double.NaN
+        gpsPreviousLon = Double.NaN
+        lastFixElapsed = 0L
+        handler.removeCallbacks(gpsStaleRunnable)
+    }
+
     private fun applyGpsFix(lat: Double, lon: Double, speedKmh: Float, accuracy: Float) {
-        latestSpeedKmh = if (speedKmh.isNaN()) -1f else speedKmh
+        if (!GpsQuality.isValidFix(lat, lon, accuracy)) return
+        latestSpeedKmh = if (speedKmh.isFinite() && speedKmh >= 0f) speedKmh else -1f
         latestAccuracy = accuracy
         latestGps = String.format(Locale.US, "%.5f\n%.5f", lat, lon)
         if (gpsPreviousLat.isFinite() && gpsPreviousLon.isFinite()) {
@@ -2638,6 +3177,8 @@ class MainActivity : Activity() {
         gpsPreviousLat = lat
         gpsPreviousLon = lon
         lastFixElapsed = SystemClock.elapsedRealtime()
+        handler.removeCallbacks(gpsStaleRunnable)
+        handler.postDelayed(gpsStaleRunnable, GpsQuality.MAX_AGE_MS + 50L)
         if (resumed) {
             when (currentScreen) {
                 SCREEN_HOME, SCREEN_VIEW -> refreshMetrics()
@@ -2676,11 +3217,13 @@ class MainActivity : Activity() {
         gpsFixValue.text = if (latestGps.isEmpty()) {
             "Sin posición todavía."
         } else {
+            val fresh = gpsFixFresh()
             val age = if (lastFixElapsed > 0L) {
                 formatDuration((SystemClock.elapsedRealtime() - lastFixElapsed).coerceAtLeast(0L))
             } else "—"
-            val speed = if (latestSpeedKmh >= 0f) String.format(Locale.US, "%.1f km/h", latestSpeedKmh) else "—"
-            val acc = if (latestAccuracy >= 0f) String.format(Locale.US, "± %.0f m", latestAccuracy) else "—"
+            val speedKmh = currentSpeedKmh()
+            val speed = if (speedKmh.isNaN()) "—" else String.format(Locale.US, "%.1f km/h", speedKmh)
+            val acc = if (fresh && latestAccuracy >= 0f) String.format(Locale.US, "± %.0f m", latestAccuracy) else "—"
             "Posición   ${latestGps.replace("\n", ", ")}\nPrecisión  $acc  ·  Velocidad  $speed\nÚltimo fix hace $age"
         }
         updateRideButton()
@@ -2698,9 +3241,9 @@ class MainActivity : Activity() {
         handler.removeCallbacks(samplerRunnable)
     }
 
-    /** El muestreo de gráficas solo corre con la pantalla Ver visible en modo Gráficas. */
+    /** El muestreo de gráficas solo corre con la pantalla Ver visible, en modo Gráficas y sin pausa. */
     private fun updateSamplerState() {
-        val needed = resumed && currentScreen == SCREEN_VIEW && viewMode == VIEW_MODE_CHART
+        val needed = resumed && currentScreen == SCREEN_VIEW && viewMode == VIEW_MODE_CHART && !liveChartsPaused
         if (needed) startSampler() else stopSampler()
     }
 
@@ -2752,9 +3295,9 @@ class MainActivity : Activity() {
             pitchValue.setTextColor(if (hasPitch) PitchBarView.colorForPitch(pitch) else muted)
             val heading = magneticHeadingDeg()
             compassDial.setHeading(if (heading.isNaN()) null else heading)
-            val gpsReliable = latestGps.isNotEmpty() && latestAccuracy >= 0f && latestAccuracy <= 30f
-            if (gpsReliable && latestSpeedKmh >= 0f) {
-                speedValue.text = String.format(Locale.getDefault(), "%.0f km/h", latestSpeedKmh)
+            val speed = currentSpeedKmh()
+            if (!speed.isNaN()) {
+                speedValue.text = String.format(Locale.getDefault(), "%.0f km/h", speed)
                 speedValue.setTextColor(lime)
             } else {
                 speedValue.text = "— km/h"
@@ -2818,9 +3361,7 @@ class MainActivity : Activity() {
 
         val compareAll = button("Comparar rutas", harleyOrange, harleyOnOrange).apply {
             textSize = 13f
-            setOnClickListener {
-                if (files.size >= 2) openCompareDialog(files.first()) else toast("Necesitas al menos dos rutas para comparar.")
-            }
+            setOnClickListener { openRoutesCompareDialog() }
         }
         routesContainer.addView(compareAll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(8); bottomMargin = dp(10) })
 
@@ -3126,6 +3667,25 @@ class MainActivity : Activity() {
     // Permisos y acciones
     // ---------------------------------------------------------------------------------------------
 
+    /** El botón de grabar exige GPS activo y permiso antes de iniciar la sesión. */
+    private fun onRideButtonClick() {
+        if (isRecording) {
+            performAction(ACTION_STOP)
+            return
+        }
+        if (!hasLocationPermission()) {
+            ensurePermissions(ACTION_START)
+            return
+        }
+        if (!isGpsProviderEnabled()) {
+            toast("Activa la ubicación (GPS) del móvil para guardar una ruta.")
+            updateGpsSection()
+            openLocationSettings()
+            return
+        }
+        ensurePermissions(ACTION_START)
+    }
+
     private fun ensurePermissions(action: String) {
         val requested = when (action) {
             ACTION_SCAN -> if (Build.VERSION.SDK_INT >= 31) {
@@ -3191,6 +3751,16 @@ class MainActivity : Activity() {
                 startLiveGps()
             }
             ACTION_START -> {
+                if (!canRecordRoute()) {
+                    updateGpsSection()
+                    if (!hasLocationPermission()) {
+                        toast("Falta el permiso de ubicación para grabar la ruta.")
+                    } else {
+                        toast("Activa la ubicación (GPS) del móvil para guardar una ruta.")
+                        openLocationSettings()
+                    }
+                    return
+                }
                 val intent = Intent(this, RideRecorderService::class.java).setAction(RideRecorderService.ACTION_START)
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
                 // La UI cambia a "Grabando" cuando el servicio confirma con ACTION_RECORDING_CHANGED.
@@ -3357,6 +3927,8 @@ class MainActivity : Activity() {
         curveSnapshot = CurveDetector.Snapshot.EMPTY
         previousYaw = Float.NaN
         fusedYawDelta = 0f
+        imuCycleLastType = -1
+        imuCycleLastElapsed = 0L
         resetPeaks()
     }
 
@@ -3393,49 +3965,128 @@ class MainActivity : Activity() {
         } + if (bytes.size > 24) " …" else ""
         val samples = parser.feed(bytes)
         decodedFrameCount += samples.size
-        samples.forEach { sample ->
+        val elapsedNow = SystemClock.elapsedRealtime()
+        val fullCount = samples.count { it.type == 0x61 }
+        val fullTimes = if (fullCount > 0) planImuBatchTimes(elapsedNow, fullCount) else LongArray(0)
+        var fullIndex = 0
+        for (sample in samples) {
             latestRawPacket = "0x${sample.type.toString(16).uppercase()} · ${sample.rawHex}"
-            when (sample.type) {
-                0x61 -> {
-                    ax = sample.axG ?: ax; ay = sample.ayG ?: ay; az = sample.azG ?: az
-                    gx = sample.gxDps ?: gx; gy = sample.gyDps ?: gy; gz = sample.gzDps ?: gz
-                    rollRaw = sample.rollDeg ?: rollRaw; pitchRaw = sample.pitchDeg ?: pitchRaw; yaw = sample.yawDeg ?: yaw
-                    applyRollPitchOffsets()
+            val type = sample.type
+            if (type == 0x61) {
+                // Cada trama 0x61 es una muestra completa por sí sola.
+                if (imuCycleLastType >= 0) {
+                    emitImuSample(imuCycleLastElapsed)
+                    imuCycleLastType = -1
                 }
-                0x51 -> {
-                    ax = sample.axG ?: ax; ay = sample.ayG ?: ay; az = sample.azG ?: az
-                    temperature = sample.temperatureC ?: temperature
+                applySensorSample(sample)
+                emitImuSample(fullTimes[fullIndex++])
+            } else if (type in 0x51..0x54) {
+                // Las tramas de datos de un ciclo llegan en orden creciente de tipo. Un tipo repetido
+                // o menor indica que empieza otro ciclo: se emite el ciclo anterior ya completo.
+                if (imuCycleLastType >= 0 && type <= imuCycleLastType) {
+                    emitImuSample(imuCycleLastElapsed)
+                    imuCycleLastType = -1
                 }
-                0x50 -> chipTime = sample.chipTime ?: chipTime
-                0x52 -> {
-                    gx = sample.gxDps ?: gx; gy = sample.gyDps ?: gy; gz = sample.gzDps ?: gz
-                    batteryV = sample.batteryV ?: batteryV
-                }
-                0x53 -> {
-                    rollRaw = sample.rollDeg ?: rollRaw; pitchRaw = sample.pitchDeg ?: pitchRaw; yaw = sample.yawDeg ?: yaw
-                    applyRollPitchOffsets()
-                    firmwareVersion = sample.firmwareVersion ?: firmwareVersion
-                }
-                0x54 -> { mx = sample.mxRaw ?: mx; my = sample.myRaw ?: my; mz = sample.mzRaw ?: mz; temperature = sample.temperatureC ?: temperature }
-                0x55 -> {
-                    ports[0] = sample.port0 ?: ports[0]; ports[1] = sample.port1 ?: ports[1]
-                    ports[2] = sample.port2 ?: ports[2]; ports[3] = sample.port3 ?: ports[3]
-                }
-                0x56 -> { pressurePa = sample.pressurePa ?: pressurePa; barometricHeightM = sample.barometricHeightM ?: barometricHeightM }
-                0x59 -> {
-                    q0 = sample.q0 ?: q0; q1 = sample.q1 ?: q1
-                    q2 = sample.q2 ?: q2; q3 = sample.q3 ?: q3
-                }
+                applySensorSample(sample)
+                imuCycleLastType = type
+                imuCycleLastElapsed = elapsedNow
+            } else {
+                // Tramas auxiliares (hora del chip, puertos, presión, cuaternión...): solo actualizan estado.
+                applySensorSample(sample)
             }
-            // Actualiza el detector por muestra (no por refresco de UI) para no perder giros.
-            updateCurveDetector(SystemClock.elapsedRealtime())
-            if (recordingActive) broadcastImuSample()
         }
         scheduleUiRefresh()
     }
 
+    /** Vuelca una trama del sensor en las variables de telemetría en vivo. */
+    private fun applySensorSample(sample: WitMotionParser.Sample) {
+        when (sample.type) {
+            0x61 -> {
+                ax = sample.axG ?: ax; ay = sample.ayG ?: ay; az = sample.azG ?: az
+                gx = sample.gxDps ?: gx; gy = sample.gyDps ?: gy; gz = sample.gzDps ?: gz
+                rollRaw = sample.rollDeg ?: rollRaw; pitchRaw = sample.pitchDeg ?: pitchRaw; yaw = sample.yawDeg ?: yaw
+                applyRollPitchOffsets()
+            }
+            0x51 -> {
+                ax = sample.axG ?: ax; ay = sample.ayG ?: ay; az = sample.azG ?: az
+                temperature = sample.temperatureC ?: temperature
+            }
+            0x50 -> chipTime = sample.chipTime ?: chipTime
+            0x52 -> {
+                gx = sample.gxDps ?: gx; gy = sample.gyDps ?: gy; gz = sample.gzDps ?: gz
+                batteryV = sample.batteryV ?: batteryV
+            }
+            0x53 -> {
+                rollRaw = sample.rollDeg ?: rollRaw; pitchRaw = sample.pitchDeg ?: pitchRaw; yaw = sample.yawDeg ?: yaw
+                applyRollPitchOffsets()
+                firmwareVersion = sample.firmwareVersion ?: firmwareVersion
+            }
+            0x54 -> { mx = sample.mxRaw ?: mx; my = sample.myRaw ?: my; mz = sample.mzRaw ?: mz; temperature = sample.temperatureC ?: temperature }
+            0x55 -> {
+                ports[0] = sample.port0 ?: ports[0]; ports[1] = sample.port1 ?: ports[1]
+                ports[2] = sample.port2 ?: ports[2]; ports[3] = sample.port3 ?: ports[3]
+            }
+            0x56 -> { pressurePa = sample.pressurePa ?: pressurePa; barometricHeightM = sample.barometricHeightM ?: barometricHeightM }
+            0x59 -> {
+                q0 = sample.q0 ?: q0; q1 = sample.q1 ?: q1
+                q2 = sample.q2 ?: q2; q3 = sample.q3 ?: q3
+            }
+        }
+    }
+
+    /**
+     * Reparte las marcas de tiempo de un lote de muestras 0x61 recibidas en una misma notificación.
+     * Si hay un intervalo fiable desde la emisión anterior, interpola entre ambas; si no, usa ~10 ms
+     * por muestra hacia atrás desde la recepción. El resultado es estrictamente creciente.
+     */
+    private fun planImuBatchTimes(now: Long, count: Int): LongArray {
+        val times = LongArray(count)
+        val previous = lastImuSampleElapsed
+        val delta = now - previous
+        var last = previous
+        for (i in 0 until count) {
+            var t = if (previous > 0L && delta in 1L..2000L) {
+                previous + (delta * (i + 1)) / count
+            } else {
+                now - (count - 1 - i) * 10L
+            }
+            if (t < 1L) t = 1L
+            if (last > 0L && t <= last) t = last + 1L
+            times[i] = t
+            last = t
+        }
+        return times
+    }
+
+    /**
+     * Emite una muestra IMU completa: actualiza el detector de curvas y, si se está grabando,
+     * envía una única fila al servicio con una marca de tiempo monotónica.
+     */
+    private fun emitImuSample(sampleElapsedMs: Long) {
+        val rawElapsed = if (sampleElapsedMs > 0L) sampleElapsedMs else SystemClock.elapsedRealtime()
+        var elapsed = rawElapsed
+        if (lastImuSampleElapsed > 0L && elapsed <= lastImuSampleElapsed) {
+            elapsed = lastImuSampleElapsed + 1L
+        }
+        lastImuSampleElapsed = elapsed
+        updateLiveImuDerived(elapsed)
+        updateCurveDetector(elapsed)
+        if (!recordingActive) return
+        broadcastImuSample(elapsed)
+    }
+
+    /**
+     * Calcula los derivados que alimentan las gráficas en vivo (vibración, aceleración lateral y
+     * módulo de aceleración). No interviene en la grabación ni en el CSV.
+     */
+    private fun updateLiveImuDerived(sampleElapsedMs: Long) {
+        liveVibrationG = liveVibration.addSample(sampleElapsedMs, ax, ay, az)
+        liveLateralG = ImuDerived.lateralG(roll)
+        liveAccelG = ImuDerived.accelMagnitudeG(ax, ay, az)
+    }
+
     /** Envía la muestra IMU actual al servicio de grabación (sensor BLE o sensores del teléfono). */
-    private fun broadcastImuSample() {
+    private fun broadcastImuSample(sampleElapsedMs: Long) {
         sendBroadcast(
             Intent(RideRecorderService.ACTION_SENSOR_DATA).setPackage(packageName)
                 .putExtra("ax", ax).putExtra("ay", ay).putExtra("az", az)
@@ -3448,7 +4099,9 @@ class MainActivity : Activity() {
                 .putExtra("d2", ports[2]).putExtra("d3", ports[3])
                 .putExtra("pressure", pressurePa).putExtra("baroHeight", barometricHeightM)
                 .putExtra("yawDelta", fusedYawDelta).putExtra("gzFused", gz)
-                .putExtra("gpsBearing", gpsBearing).putExtra("curveId", if (curveSnapshot.active) curveSnapshot.id else 0)
+                .putExtra("gpsBearing", if (gpsFixFresh()) gpsBearing else Float.NaN)
+                .putExtra(RideRecorderService.EXTRA_SAMPLE_ELAPSED, sampleElapsedMs)
+                .putExtra("curveId", if (curveSnapshot.active) curveSnapshot.id else 0)
                 .putExtra("curveDirection", curveSnapshot.direction).putExtra("curveAngle", curveSnapshot.angleDeg)
                 .putExtra("chipTime", chipTime).putExtra("raw", latestRawPacket)
         )
@@ -3458,13 +4111,101 @@ class MainActivity : Activity() {
     // Sensores del teléfono (modo de respaldo si no hay WT901 disponible)
     // ---------------------------------------------------------------------------------------------
 
+    /**
+     * Ejes del móvil que actúan como X lógico (derecha de la moto) e Y lógico (avance) para cada
+     * postura de montaje; el eje Z lógico (arriba) lo deriva Android como X × Y. Con ese remapeo,
+     * `getOrientation` devuelve el rumbo del avance, el cabeceo (pitch) y la inclinación lateral (roll).
+     */
+    private fun phoneAxisRemap(mount: Int): Pair<Int, Int> = when (mount) {
+        PHONE_MOUNT_FLAT_FRONT -> SensorManager.AXIS_X to SensorManager.AXIS_Y
+        PHONE_MOUNT_FLAT_BACK -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_MINUS_Y
+        PHONE_MOUNT_LANDSCAPE_LEFT -> SensorManager.AXIS_MINUS_Y to SensorManager.AXIS_X
+        PHONE_MOUNT_LANDSCAPE_RIGHT -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X
+        PHONE_MOUNT_UPRIGHT_RIDER -> SensorManager.AXIS_X to SensorManager.AXIS_MINUS_Z
+        PHONE_MOUNT_UPRIGHT_FORWARD -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_Z
+        else -> SensorManager.AXIS_X to SensorManager.AXIS_Y
+    }
+
+    private fun phoneMountLabel(mount: Int): String = when (mount) {
+        PHONE_MOUNT_FLAT_FRONT -> "Plano · borde superior al frente"
+        PHONE_MOUNT_FLAT_BACK -> "Plano · borde superior hacia ti"
+        PHONE_MOUNT_LANDSCAPE_LEFT -> "Paisaje · borde superior a la izquierda"
+        PHONE_MOUNT_LANDSCAPE_RIGHT -> "Paisaje · borde superior a la derecha"
+        PHONE_MOUNT_UPRIGHT_RIDER -> "Vertical · pantalla al rider"
+        PHONE_MOUNT_UPRIGHT_FORWARD -> "Vertical · pantalla al frente"
+        else -> "Plano · borde superior al frente"
+    }
+
+    private fun phoneMountDescription(mount: Int): String = when (mount) {
+        PHONE_MOUNT_FLAT_FRONT ->
+            "Móvil tumbado con la pantalla hacia arriba y el borde superior mirando al frente de la moto. " +
+                "Es la postura equivalente al WT901."
+        PHONE_MOUNT_FLAT_BACK ->
+            "Móvil tumbado con la pantalla hacia arriba y el borde superior mirando al rider."
+        PHONE_MOUNT_LANDSCAPE_LEFT ->
+            "Móvil tumbado en horizontal con la pantalla hacia arriba y su borde superior hacia la izquierda de la moto."
+        PHONE_MOUNT_LANDSCAPE_RIGHT ->
+            "Móvil tumbado en horizontal con la pantalla hacia arriba y su borde superior hacia la derecha de la moto."
+        PHONE_MOUNT_UPRIGHT_RIDER ->
+            "Móvil de pie en un soporte, con la pantalla mirando al rider y el borde superior hacia arriba."
+        PHONE_MOUNT_UPRIGHT_FORWARD ->
+            "Móvil de pie, con la pantalla mirando hacia delante y el borde superior hacia arriba."
+        else ->
+            "Móvil tumbado con la pantalla hacia arriba y el borde superior mirando al frente de la moto."
+    }
+
+    private fun updatePhoneMountUi() {
+        if (!::phoneMountButton.isInitialized) return
+        phoneMountButton.text = "Postura: ${phoneMountLabel(phoneMount)}"
+        phoneMountHint.text = phoneMountDescription(phoneMount)
+    }
+
+    private fun showPhoneMountDialog() {
+        val labels = arrayOf(
+            phoneMountLabel(PHONE_MOUNT_FLAT_FRONT),
+            phoneMountLabel(PHONE_MOUNT_FLAT_BACK),
+            phoneMountLabel(PHONE_MOUNT_LANDSCAPE_LEFT),
+            phoneMountLabel(PHONE_MOUNT_LANDSCAPE_RIGHT),
+            phoneMountLabel(PHONE_MOUNT_UPRIGHT_RIDER),
+            phoneMountLabel(PHONE_MOUNT_UPRIGHT_FORWARD)
+        )
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Postura del móvil")
+            .setSingleChoiceItems(labels, phoneMount) { listDialog, which ->
+                setPhoneMount(which)
+                listDialog.dismiss()
+            }
+            .setNegativeButton("Cancelar", null)
+            .create()
+        dialog.show()
+    }
+
+    /** Cambia la postura del móvil y reinicia los picos para no mezclar lecturas de ejes distintos. */
+    private fun setPhoneMount(mount: Int) {
+        val clean = mount.coerceIn(PHONE_MOUNT_FLAT_FRONT, PHONE_MOUNT_UPRIGHT_FORWARD)
+        if (clean == phoneMount) return
+        phoneMount = clean
+        prefs.edit().putInt(KEY_PHONE_MOUNT, clean).apply()
+        // El cambio de ejes puede dar un salto brusco: se evita que el detector de curvas lo cuente.
+        previousYaw = Float.NaN
+        resetPeaks()
+        updatePhoneMountUi()
+        refreshMetrics()
+        toast("Postura del móvil: ${phoneMountLabel(clean)}")
+    }
+
     private val phoneRotationListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
             if (!phoneSensorsActive || channelActive) return
             val values = event.values
             if (values.size < 3) return
             SensorManager.getRotationMatrixFromVector(phoneRotationMatrix, values)
-            SensorManager.getOrientation(phoneRotationMatrix, phoneOrientation)
+            // Remapea los ejes del móvil a los de la moto según la postura de montaje: X lógico =
+            // derecha de la moto, Y lógico = avance y Z lógico = arriba. Así el pitch es el cabeceo
+            // y el roll la inclinación lateral aunque el móvil vaya vertical o en paisaje.
+            val (axisX, axisY) = phoneAxisRemap(phoneMount)
+            SensorManager.remapCoordinateSystem(phoneRotationMatrix, axisX, axisY, phoneRemapMatrix)
+            SensorManager.getOrientation(phoneRemapMatrix, phoneOrientation)
             val azimuth = Math.toDegrees(phoneOrientation[0].toDouble()).toFloat()
             val pitchDeg = Math.toDegrees(phoneOrientation[1].toDouble()).toFloat()
             val rollDeg = Math.toDegrees(phoneOrientation[2].toDouble()).toFloat()
@@ -3568,8 +4309,7 @@ class MainActivity : Activity() {
         applyRollPitchOffsets()
         latestRawPacket = "phone"
         chipTime = "phone"
-        updateCurveDetector(SystemClock.elapsedRealtime())
-        if (recordingActive) broadcastImuSample()
+        emitImuSample(SystemClock.elapsedRealtime())
         scheduleUiRefresh()
     }
 
@@ -3585,6 +4325,16 @@ class MainActivity : Activity() {
         curveSnapshot = CurveDetector.Snapshot.EMPTY
         previousYaw = Float.NaN
         fusedYawDelta = 0f
+        imuCycleLastType = -1
+        imuCycleLastElapsed = 0L
+        lastImuSampleElapsed = 0L
+        liveVibration.clear()
+        liveVibrationG = Float.NaN
+        liveLateralG = Float.NaN
+        liveAccelG = Float.NaN
+        chartSmoothRoll = Float.NaN
+        chartSmoothPitch = Float.NaN
+        liveChartBindings.forEach { it.chart.clear() }
         resetPeaks()
         refreshMetrics()
     }
@@ -3618,6 +4368,23 @@ class MainActivity : Activity() {
         return b
     }
 
+    /** Carga la nivelación de la fuente activa: WT901 y teléfono guardan sus offsets por separado. */
+    private fun loadOffsetsForSource() {
+        val phone = sensorSource == SENSOR_SOURCE_PHONE
+        rollOffsetDeg = prefs.getFloat(if (phone) KEY_ROLL_OFFSET_PHONE else KEY_ROLL_OFFSET, 0f)
+        pitchOffsetDeg = prefs.getFloat(if (phone) KEY_PITCH_OFFSET_PHONE else KEY_PITCH_OFFSET, 0f)
+        if (::levelOffsetValue.isInitialized) levelOffsetValue.text = levelOffsetLabel()
+    }
+
+    /** Guarda la nivelación actual en las claves de la fuente activa. */
+    private fun persistOffsetsForSource() {
+        val phone = sensorSource == SENSOR_SOURCE_PHONE
+        prefs.edit()
+            .putFloat(if (phone) KEY_ROLL_OFFSET_PHONE else KEY_ROLL_OFFSET, rollOffsetDeg)
+            .putFloat(if (phone) KEY_PITCH_OFFSET_PHONE else KEY_PITCH_OFFSET, pitchOffsetDeg)
+            .apply()
+    }
+
     private fun applyRollPitchOffsets() {
         roll = if (rollRaw.isFinite()) normalizeDeg180(rollRaw - rollOffsetDeg) else Float.NaN
         pitch = if (pitchRaw.isFinite()) normalizeDeg180(pitchRaw - pitchOffsetDeg) else Float.NaN
@@ -3643,7 +4410,7 @@ class MainActivity : Activity() {
         }
         rollOffsetDeg = rollRaw
         pitchOffsetDeg = pitchRaw
-        prefs.edit().putFloat(KEY_ROLL_OFFSET, rollOffsetDeg).putFloat(KEY_PITCH_OFFSET, pitchOffsetDeg).apply()
+        persistOffsetsForSource()
         applyRollPitchOffsets()
         // Al recalibrar la referencia también se borran los máximos/mínimos alcanzados anteriores.
         resetPeaks()
@@ -3655,7 +4422,7 @@ class MainActivity : Activity() {
     private fun clearLevel() {
         rollOffsetDeg = 0f
         pitchOffsetDeg = 0f
-        prefs.edit().putFloat(KEY_ROLL_OFFSET, 0f).putFloat(KEY_PITCH_OFFSET, 0f).apply()
+        persistOffsetsForSource()
         applyRollPitchOffsets()
         if (::levelOffsetValue.isInitialized) levelOffsetValue.text = levelOffsetLabel()
         refreshMetrics()
@@ -3670,8 +4437,8 @@ class MainActivity : Activity() {
             yawDeg = yaw,
             gyroZDps = gz,
             rollDeg = roll,
-            speedKmh = latestSpeedKmh,
-            gpsBearingDeg = gpsBearing
+            speedKmh = currentSpeedKmh(),
+            gpsBearingDeg = if (gpsFixFresh()) gpsBearing else Float.NaN
         )
         curveSnapshot = curveDetector.snapshot()
         previousYaw = yaw
@@ -3697,6 +4464,8 @@ class MainActivity : Activity() {
         val filter = IntentFilter().apply {
             addAction(RideRecorderService.ACTION_LOCATION_UPDATE)
             addAction(RideRecorderService.ACTION_RECORDING_CHANGED)
+            addAction(RideRecorderService.ACTION_RECORDING_ERROR)
+            addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(appReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(appReceiver, filter)
@@ -3809,6 +4578,7 @@ class MainActivity : Activity() {
             .putFloat(KEY_EVAL_SPEED_LIMIT, evalThresholds.speedLimitKmh)
             .putFloat(KEY_EVAL_VIBRATION, evalThresholds.vibrationHighG)
             .apply()
+        updateLiveChartReferences()
     }
 
     /** Fila con deslizador estándar y valor visible para un umbral de evaluación. */
@@ -5133,7 +5903,8 @@ class MainActivity : Activity() {
     private fun openOverlayChartDialog(
         current: File,
         currentResult: RideAnalysis,
-        others: List<Pair<File, RideAnalysis>>
+        others: List<Pair<File, RideAnalysis>>,
+        labels: List<String>? = null
     ) {
         val sessions = listOf(current to currentResult) + others
         if (sessions.size < 2) return
@@ -5189,7 +5960,9 @@ class MainActivity : Activity() {
         )
 
         val colors = intArrayOf(lime, cyan, violet, warning)
-        val names = sessions.mapIndexed { i, (file, _) -> if (i == 0) "Actual" else shortRideName(file) }
+        val names = sessions.mapIndexed { i, (file, _) ->
+            labels?.getOrNull(i) ?: if (i == 0) "Actual" else shortRideName(file)
+        }
 
         val metricChips = mutableListOf<TextView>()
         val alignChips = mutableListOf<TextView>()
@@ -5688,6 +6461,60 @@ class MainActivity : Activity() {
         analysisScroll.post { analysisScroll.smoothScrollTo(0, (card.top + dp(4)).coerceAtLeast(0)) }
     }
 
+    /** Selector múltiple reutilizable para comparar rutas (desde Análisis o desde Rutas). */
+    private fun showComparePicker(
+        files: List<File>,
+        title: String,
+        minSelection: Int,
+        maxSelection: Int,
+        onConfirm: (List<File>) -> Unit
+    ) {
+        val labels = files.map { formatRideName(it) }.toTypedArray()
+        val selected = sortedSetOf<Int>()
+        var refreshPositive: (() -> Unit)? = null
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMultiChoiceItems(labels, null) { listDialog, which, isChecked ->
+                if (isChecked) {
+                    if (selected.size >= maxSelection) {
+                        (listDialog as? AlertDialog)?.listView?.setItemChecked(which, false)
+                        toast("Máximo $maxSelection rutas para comparar.")
+                    } else {
+                        selected.add(which)
+                    }
+                } else {
+                    selected.remove(which)
+                }
+                refreshPositive?.invoke()
+            }
+            .setPositiveButton("Comparar", null)
+            .setNegativeButton("Cancelar", null)
+            .create()
+        refreshPositive = {
+            val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            if (button != null) {
+                val enabled = selected.size >= minSelection
+                button.isEnabled = enabled
+                button.alpha = if (enabled) 1f else 0.4f
+            }
+        }
+        dialog.setOnShowListener {
+            refreshPositive?.invoke()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (selected.size < minSelection) {
+                    val message = if (minSelection <= 1) "Selecciona al menos una ruta."
+                    else "Selecciona al menos $minSelection rutas para comparar."
+                    toast(message)
+                    return@setOnClickListener
+                }
+                val chosen = selected.map { files[it] }
+                dialog.dismiss()
+                onConfirm(chosen)
+            }
+        }
+        dialog.show()
+    }
+
     private fun openCompareDialog(current: File) {
         val others = File(filesDir, "rides").listFiles { f -> f.extension.equals("csv", true) }
             ?.filter { it.name != current.name }
@@ -5697,31 +6524,30 @@ class MainActivity : Activity() {
             toast("No hay otras rutas guardadas para comparar.")
             return
         }
-        val labels = others.map { formatRideName(it) }.toTypedArray()
-        val selected = mutableSetOf<Int>()
-        AlertDialog.Builder(this)
-            .setTitle("Comparar con…")
-            .setMultiChoiceItems(labels, null) { dialog, which, isChecked ->
-                if (isChecked) {
-                    if (selected.size >= 3) {
-                        (dialog as? AlertDialog)?.listView?.setItemChecked(which, false)
-                        toast("Máximo 3 rutas para comparar.")
-                    } else {
-                        selected.add(which)
-                    }
-                } else {
-                    selected.remove(which)
-                }
-            }
-            .setPositiveButton("Comparar") { _, _ ->
-                if (selected.isEmpty()) {
-                    toast("Selecciona al menos una ruta.")
-                } else {
-                    runComparison(current, selected.sorted().map { others[it] })
-                }
-            }
-            .setNegativeButton("Cancelar", null)
-            .show()
+        showComparePicker(
+            files = others,
+            title = "Comparar con…",
+            minSelection = 1,
+            maxSelection = 3
+        ) { selected -> runComparison(current, selected) }
+    }
+
+    /** «Comparar rutas» desde la pantalla Rutas: elige de 2 a 3 sesiones cualesquiera. */
+    private fun openRoutesCompareDialog() {
+        val files = File(filesDir, "rides").listFiles { f -> f.extension.equals("csv", true) }
+            ?.filter { it.name != currentRecordingFileName() }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
+        if (files.size < 2) {
+            toast("Necesitas al menos dos rutas para comparar.")
+            return
+        }
+        showComparePicker(
+            files = files,
+            title = "Comparar rutas",
+            minSelection = 2,
+            maxSelection = 3
+        ) { selected -> runRoutesComparison(selected) }
     }
 
     private fun runComparison(current: File, files: List<File>) {
@@ -5745,6 +6571,96 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    /** Comparativa independiente de Análisis: se abre en su propio diálogo desde Rutas. */
+    private fun runRoutesComparison(files: List<File>) {
+        if (files.size < 2) return
+        comparisonDialog?.dismiss()
+        val token = ++routesCompareToken
+        val thresholds = evalThresholds
+        val dialog = Dialog(this)
+        comparisonDialog = dialog
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(panelTop, panelBottom)
+            ).apply {
+                cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), harleyStroke)
+            }
+        }
+        val header = row().apply { gravity = Gravity.CENTER_VERTICAL }
+        val titleCol = column()
+        titleCol.addView(text("Comparativa de rutas", 15, ink, true))
+        titleCol.addView(
+            text("${files.size} sesiones · notas y métricas", 9, muted).apply {
+                setPadding(0, dp(2), 0, 0)
+            }
+        )
+        header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(
+            text("CERRAR", 11, harleyOrange, true, tracking = 0.08f).apply {
+                gravity = Gravity.CENTER
+                isClickable = true
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = pressable(Color.TRANSPARENT, 10)
+                setOnClickListener { dialog.dismiss() }
+            }
+        )
+        root.addView(header)
+        val content = column()
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isVerticalScrollBarEnabled = false
+            addView(content)
+        }
+        val scrollHeight = (resources.displayMetrics.heightPixels * 0.62f).toInt().coerceAtLeast(dp(240))
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight).apply {
+                topMargin = dp(6)
+            }
+        )
+        content.addView(
+            text(
+                "Comparando ${files.size} rutas…",
+                12, muted
+            ).apply { setPadding(dp(4), dp(18), dp(4), dp(18)) }
+        )
+        dialog.setContentView(root)
+        dialog.setOnDismissListener {
+            if (comparisonDialog === dialog) comparisonDialog = null
+            if (token == routesCompareToken) ++routesCompareToken
+        }
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            val maxWidth = resources.displayMetrics.widthPixels - dp(20)
+            val width = (resources.displayMetrics.widthPixels * 0.96f).toInt().coerceAtMost(maxWidth)
+            setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        Thread {
+            val results = files.map { it to RideAnalyzer.analyze(it, thresholds, includeCharts = true) }
+            runOnUiThread {
+                if (token != routesCompareToken || !dialog.isShowing || isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                content.removeAllViews()
+                content.addView(
+                    buildComparisonCard(
+                        current = files.first(),
+                        currentResult = results.first().second,
+                        others = results.drop(1),
+                        labels = files.map { shortRideName(it) },
+                        referenceLabel = "la primera ruta"
+                    )
+                )
+            }
+        }.start()
+    }
+
     private fun renderComparison(
         current: File,
         currentResult: RideAnalysis,
@@ -5752,6 +6668,25 @@ class MainActivity : Activity() {
     ) {
         val container = comparisonContainer ?: return
         container.removeAllViews()
+        container.addView(
+            buildComparisonCard(
+                current = current,
+                currentResult = currentResult,
+                others = others,
+                labels = listOf("Actual") + others.map { shortRideName(it.first) },
+                referenceLabel = "la ruta actual"
+            )
+        )
+    }
+
+    /** Construye la tarjeta comparativa reutilizada por Análisis y por Rutas. */
+    private fun buildComparisonCard(
+        current: File,
+        currentResult: RideAnalysis,
+        others: List<Pair<File, RideAnalysis>>,
+        labels: List<String>,
+        referenceLabel: String
+    ): LinearLayout {
         val card = card().apply { setPadding(dp(14), dp(14), dp(12), dp(14)) }
         val sessions = listOf(current to currentResult) + others
         val colWidth = 82
@@ -5774,7 +6709,7 @@ class MainActivity : Activity() {
         val headerRow = row()
         headerRow.addView(cell("MÉTRICA", labelWidth, secondary, true, alignEnd = false, size = 9))
         sessions.forEachIndexed { index, (file, _) ->
-            val label = if (index == 0) "Actual" else shortRideName(file)
+            val label = labels.getOrNull(index) ?: if (index == 0) "Actual" else shortRideName(file)
             headerRow.addView(cell(label, colWidth, if (index == 0) lime else ink, true, alignEnd = false, size = 9))
         }
         table.addView(headerRow)
@@ -5854,7 +6789,7 @@ class MainActivity : Activity() {
         card.addView(scroll)
         card.addView(
             text(
-                "Desliza en horizontal para ver todas las rutas. Verde: mejor que la ruta actual; " +
+                "Desliza en horizontal para ver todas las rutas. Verde: mejor que $referenceLabel; " +
                     "rojo: peor. Solo se comparan las notas; velocidad e inclinación se muestran sin valorar.",
                 9, muted
             ).apply {
@@ -5867,14 +6802,14 @@ class MainActivity : Activity() {
                 button("Ver gráficas superpuestas", Color.TRANSPARENT, lime).apply {
                     textSize = 13f
                     background = pressable(Color.TRANSPARENT, 14, strokeColor = Color.rgb(62, 76, 88))
-                    setOnClickListener { openOverlayChartDialog(current, currentResult, others) }
+                    setOnClickListener { openOverlayChartDialog(current, currentResult, others, labels) }
                 },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply {
                     topMargin = dp(10)
                 }
             )
         }
-        container.addView(card)
+        return card
     }
 
     private fun shortRideName(file: File): String {
@@ -6134,6 +7069,27 @@ class MainActivity : Activity() {
         val witMotion: Boolean
     )
 
+    /** Gráficas disponibles en «Ver → Gráficas», en el orden en que se muestran. */
+    private enum class LiveChart(val id: String, val title: String, val label: String, val unit: String) {
+        INCLINATION("incl", "INCLINACIÓN", "Inclinación (Roll y Pitch)", "±90°"),
+        SPEED("speed", "VELOCIDAD GPS", "Velocidad GPS", "km/h"),
+        LATERAL("lateral", "A. LATERAL", "Aceleración lateral", "g"),
+        VIBRATION("vibration", "VIBRACIÓN", "Vibración", "g"),
+        ACCEL("accel", "ACELERÓMETRO", "Acelerómetro (módulo)", "g"),
+        GYRO("gyro", "GIROSCOPIO", "Giroscopio (eje Z)", "°/s")
+    }
+
+    /** Vistas asociadas a una gráfica en vivo para actualizarla sin buscarlas por la jerarquía. */
+    private data class LiveChartBinding(
+        val id: LiveChart,
+        val card: LinearLayout,
+        val chart: TimeSeriesChartView,
+        val value: TextView
+    )
+
+    /** Tarjeta y texto de valor actual que devuelve el constructor de tarjetas de gráfica. */
+    private data class ChartCardParts(val card: LinearLayout, val value: TextView)
+
     companion object {
         private const val PERMISSIONS_REQUEST = 7
         /** Radio (m) para considerar que dos rutas pasan por el mismo punto geográfico. */
@@ -6146,7 +7102,15 @@ class MainActivity : Activity() {
         private const val ACTION_GPS = "gps"
         private const val ACTION_LIVE_GPS = "live_gps"
         private const val CONNECTION_TIMEOUT_MS = 10_000L
-        private const val SAMPLE_INTERVAL_MS = 200L
+        /** Periodo de muestreo de las gráficas en vivo: 50 ms (20 Hz). */
+        private const val SAMPLE_INTERVAL_MS = 50L
+        /** Cada cuántas muestras (2 × 50 ms) se repintan las gráficas y se refrescan los textos. */
+        private const val CHART_REFRESH_TICKS = 2
+        /** Peso de la muestra nueva en el suavizado exponencial del trazo de inclinación. */
+        private const val CHART_SMOOTH_ALPHA = 0.35f
+        /** Gráficas activas por defecto en «Ver → Gráficas» y preferencia donde se guarda la selección. */
+        private const val DEFAULT_VIEW_CHARTS = "incl,speed,lateral,vibration"
+        private const val KEY_VIEW_CHARTS = "view_charts"
         private const val SCREEN_HOME = 0
         private const val SCREEN_VIEW = 1
         private const val SCREEN_SETTINGS = 2
@@ -6163,6 +7127,16 @@ class MainActivity : Activity() {
         private const val KEY_LIVE_GPS = "live_gps"
         private const val KEY_ROLL_OFFSET = "roll_offset_deg"
         private const val KEY_PITCH_OFFSET = "pitch_offset_deg"
+        private const val KEY_ROLL_OFFSET_PHONE = "roll_offset_deg_phone"
+        private const val KEY_PITCH_OFFSET_PHONE = "pitch_offset_deg_phone"
+        // Postura de montaje del móvil cuando la fuente es Teléfono.
+        private const val KEY_PHONE_MOUNT = "phone_mount"
+        private const val PHONE_MOUNT_FLAT_FRONT = 0
+        private const val PHONE_MOUNT_FLAT_BACK = 1
+        private const val PHONE_MOUNT_LANDSCAPE_LEFT = 2
+        private const val PHONE_MOUNT_LANDSCAPE_RIGHT = 3
+        private const val PHONE_MOUNT_UPRIGHT_RIDER = 4
+        private const val PHONE_MOUNT_UPRIGHT_FORWARD = 5
         private const val KEY_SENSOR_SOURCE = "sensor_source"
         private const val SENSOR_SOURCE_BLE = 0
         private const val SENSOR_SOURCE_PHONE = 1

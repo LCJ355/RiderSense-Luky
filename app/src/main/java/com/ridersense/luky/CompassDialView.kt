@@ -187,7 +187,10 @@ class CompassDialView @JvmOverloads constructor(
 
         if (hasData && radius > 0f) {
             canvas.save()
-            canvas.rotate(normalize360(displayedHeading), centerX, centerY)
+            // La rosa de los vientos es fija (N arriba) y la punta roja marca el norte: cuando el
+            // rumbo crece (giro a la derecha) la aguja debe girar en sentido antihorario, como una
+            // brújula física. El valor central sigue mostrando el rumbo en grados.
+            canvas.rotate(-normalize360(displayedHeading), centerX, centerY)
             val needleLength = radius * 0.74f
             val tailLength = radius * 0.52f
             val halfWidth = 3.3f * density * scale

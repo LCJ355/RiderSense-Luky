@@ -18,6 +18,7 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
+import android.util.Log
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileWriter
@@ -32,11 +33,18 @@ class RideRecorderService : Service(), LocationListener {
     private var startedAt = 0L
     private var startedElapsed = 0L
     private var lastFlushElapsed = 0L
+    private var lastImuElapsed = -1L
+    private var consecutiveWriteFailures = 0
 
     private val sensorReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != ACTION_SENSOR_DATA || writer == null) return
-            writeRow(imuRow(intent, System.currentTimeMillis(), SystemClock.elapsedRealtime()))
+            var elapsed = intent.getLongExtra(EXTRA_SAMPLE_ELAPSED, 0L)
+            if (elapsed <= 0L) elapsed = SystemClock.elapsedRealtime()
+            // Garantiza que las filas IMU de la sesión tengan una base de tiempo estrictamente creciente.
+            if (lastImuElapsed >= 0L && elapsed <= lastImuElapsed) elapsed = lastImuElapsed + 1L
+            lastImuElapsed = elapsed
+            writeRow(imuRow(intent, System.currentTimeMillis(), elapsed))
         }
     }
 
@@ -60,14 +68,22 @@ class RideRecorderService : Service(), LocationListener {
 
     private fun startRecording() {
         if (writer != null) return
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        // Android 14+ exige el permiso de ubicación antes de iniciar el FGS de tipo location.
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            clearStaleState()
+            stopSelf()
+            return
+        }
+        val notification = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (error: Exception) {
+            Log.e(TAG, "No se pudo iniciar el servicio en primer plano", error)
+            clearStaleState()
             stopSelf()
             return
         }
@@ -80,11 +96,25 @@ class RideRecorderService : Service(), LocationListener {
             ?.trim()?.takeIf { it.isNotEmpty() }?.replace(Regex("[^A-Za-z0-9À-ÿ _.-]", RegexOption.IGNORE_CASE), "")
             ?.take(40)?.takeIf { it.isNotBlank() } ?: "Rider"
         rideFile = File(directory, "Rider_${rider.replace(' ', '_')}_$stamp.csv")
-        writer = BufferedWriter(FileWriter(rideFile!!, false), 16 * 1024)
-        writer?.write(CSV_HEADER)
-        writer?.newLine()
-        writer?.flush()
+        try {
+            writer = BufferedWriter(FileWriter(rideFile!!, false), 16 * 1024)
+            writer?.write(CSV_HEADER)
+            writer?.newLine()
+            writer?.flush()
+        } catch (error: Exception) {
+            Log.e(TAG, "No se pudo crear el archivo CSV de la ruta", error)
+            try { writer?.close() } catch (_: Exception) { }
+            writer = null
+            rideFile = null
+            clearStaleState()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            sendRecordingError("No se pudo crear el archivo de la ruta. Revisa el almacenamiento del móvil.")
+            return
+        }
         lastFlushElapsed = SystemClock.elapsedRealtime()
+        lastImuElapsed = -1L
+        consecutiveWriteFailures = 0
         isRunning = true
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
             .putBoolean(KEY_RECORDING, true)
@@ -101,13 +131,18 @@ class RideRecorderService : Service(), LocationListener {
     }
 
     override fun onLocationChanged(location: Location) {
+        if (writer == null) return
+        val ageMs = GpsQuality.ageMs(location)
+        val accuracy = if (location.hasAccuracy()) location.accuracy else Float.NaN
+        if (!GpsQuality.isValidFix(location.latitude, location.longitude, accuracy, ageMs)) return
+        val speedKmh = GpsQuality.speedKmh(location.hasSpeed(), location.speed)
         val now = System.currentTimeMillis()
-        writeRow(gpsRow(location, now, SystemClock.elapsedRealtime()))
+        writeRow(gpsRow(location, speedKmh, now, SystemClock.elapsedRealtime()))
         sendBroadcast(
             Intent(ACTION_LOCATION_UPDATE).setPackage(packageName)
                 .putExtra("lat", location.latitude).putExtra("lon", location.longitude)
-                .putExtra("speed", if (location.hasSpeed()) location.speed * 3.6f else -1f)
-                .putExtra("accuracy", location.accuracy)
+                .putExtra("speed", speedKmh)
+                .putExtra("accuracy", accuracy)
         )
     }
 
@@ -118,13 +153,13 @@ class RideRecorderService : Service(), LocationListener {
         return base + sensorColumns(intent)
     }
 
-    private fun gpsRow(location: Location, now: Long, elapsed: Long): List<String> {
+    private fun gpsRow(location: Location, speedKmh: Float, now: Long, elapsed: Long): List<String> {
         val head = listOf(
             now.toString(), elapsed.toString(), "GPS", "",
             String.format(Locale.US, "%.7f", location.latitude),
             String.format(Locale.US, "%.7f", location.longitude),
             String.format(Locale.US, "%.2f", location.accuracy),
-            if (location.hasSpeed()) String.format(Locale.US, "%.3f", location.speed * 3.6f) else "",
+            if (speedKmh >= 0f) String.format(Locale.US, "%.3f", speedKmh) else "",
             if (location.hasAltitude()) String.format(Locale.US, "%.2f", location.altitude) else ""
         )
         return head + List(COLUMN_COUNT - head.size) { "" }
@@ -156,20 +191,36 @@ class RideRecorderService : Service(), LocationListener {
     }
 
     private fun writeRow(columns: List<String>) {
+        val out = writer ?: return
         try {
-            writer?.apply {
-                write(columns.joinToString(",") { csvEscape(it) })
-                newLine()
-                // Volcado periódico (1 s) en lugar de flush por cada muestra: menos I/O y batería.
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastFlushElapsed >= 1000L) {
-                    flush()
-                    lastFlushElapsed = now
-                }
+            out.write(columns.joinToString(",") { csvEscape(it) })
+            out.newLine()
+            // Volcado periódico (1 s) en lugar de flush por cada muestra: menos I/O y batería.
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastFlushElapsed >= 1000L) {
+                out.flush()
+                lastFlushElapsed = now
             }
-        } catch (_: Exception) {
-            // Evita detener la sesión completa por un error puntual de almacenamiento.
+            if (consecutiveWriteFailures > 0) {
+                Log.i(TAG, "Escritura CSV recuperada tras $consecutiveWriteFailures fallos")
+                consecutiveWriteFailures = 0
+            }
+        } catch (error: Exception) {
+            consecutiveWriteFailures++
+            Log.e(TAG, "Fallo al escribir fila CSV ($consecutiveWriteFailures)", error)
+            // Un fallo puntual no detiene la ruta; si persiste, se avisa y se cierra la sesión.
+            if (consecutiveWriteFailures >= MAX_WRITE_FAILURES) {
+                Log.e(TAG, "Demasiados fallos consecutivos; se detiene la grabación", error)
+                sendRecordingError("Grabación detenida: no se pudo escribir en el almacenamiento.")
+                stopRecording()
+            }
         }
+    }
+
+    private fun sendRecordingError(message: String) {
+        sendBroadcast(
+            Intent(ACTION_RECORDING_ERROR).setPackage(packageName).putExtra("message", message)
+        )
     }
 
     private fun csvEscape(value: String): String =
@@ -181,11 +232,11 @@ class RideRecorderService : Service(), LocationListener {
         val fileName = rideFile?.name
         if (writer != null) {
             try { locationManager.removeUpdates(this) } catch (_: Exception) { }
-            try {
-                writer?.flush()
-                writer?.close()
-            } catch (_: Exception) { }
+            try { writer?.flush() } catch (_: Exception) { }
+            try { writer?.close() } catch (_: Exception) { }
             writer = null
+            lastImuElapsed = -1L
+            consecutiveWriteFailures = 0
             val durationSeconds = ((SystemClock.elapsedRealtime() - startedElapsed).coerceAtLeast(0L) / 1000L).toInt()
             isRunning = false
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -208,6 +259,12 @@ class RideRecorderService : Service(), LocationListener {
         rideFile = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // El IMU depende de la Activity; si se retira la tarea no debe quedar una grabación solo con GPS.
+        if (writer != null) stopRecording()
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun clearStaleState() {
@@ -255,11 +312,11 @@ class RideRecorderService : Service(), LocationListener {
         try { locationManager.removeUpdates(this) } catch (_: Exception) { }
         try { unregisterReceiver(sensorReceiver) } catch (_: Exception) { }
         if (writer != null) {
-            try {
-                writer?.flush()
-                writer?.close()
-            } catch (_: Exception) { }
+            try { writer?.flush() } catch (_: Exception) { }
+            try { writer?.close() } catch (_: Exception) { }
             writer = null
+            lastImuElapsed = -1L
+            consecutiveWriteFailures = 0
             clearStaleState()
             sendBroadcast(
                 Intent(ACTION_RECORDING_CHANGED).setPackage(packageName).putExtra("recording", false)
@@ -274,12 +331,16 @@ class RideRecorderService : Service(), LocationListener {
         const val ACTION_SENSOR_DATA = "com.ridersense.luky.action.SENSOR_DATA"
         const val ACTION_LOCATION_UPDATE = "com.ridersense.luky.action.LOCATION_UPDATE"
         const val ACTION_RECORDING_CHANGED = "com.ridersense.luky.action.RECORDING_CHANGED"
+        const val ACTION_RECORDING_ERROR = "com.ridersense.luky.action.RECORDING_ERROR"
+        const val EXTRA_SAMPLE_ELAPSED = "sampleElapsed"
         const val PREFS = "ridersense_settings"
         const val KEY_RECORDING = "recording"
         const val KEY_CURRENT_FILE = "current_file"
         const val KEY_RIDER_NAME = "rider_name"
         const val KEY_LAST_DURATION = "last_duration"
         const val KEY_STARTED_ELAPSED = "started_elapsed"
+        private const val TAG = "RideRecorderService"
+        private const val MAX_WRITE_FAILURES = 5
         private const val CHANNEL_ID = "ridersense_recording"
         private const val NOTIFICATION_ID = 101
         private const val BASE_COLUMN_COUNT = 9
