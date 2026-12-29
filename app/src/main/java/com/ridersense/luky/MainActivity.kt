@@ -1154,7 +1154,9 @@ class MainActivity : Activity() {
                 5 -> {
                     content.addView(infoHeading("Versión instalada: $version"))
                     content.addView(infoParagraph(
-                        "V-1.4\n" +
+                        "V-1.5\n" +
+                            "• Brújula con los sensores del teléfono: con el móvil plano y la pantalla hacia arriba, al girar a la derecha los grados aumentan y al girar a la izquierda disminuyen, en el mismo sentido que la aguja.\n\n" +
+                            "V-1.4\n" +
                             "• Brújula: la aguja roja apunta al rumbo magnético y gira en el mismo sentido que la moto; al girar a la derecha, la aguja gira a la derecha y los grados aumentan (N=0°, E=90°, S=180°, O=270°).\n\n" +
                             "V-1.3\n" +
                             "• Gráficas en vivo a 20 Hz: Inclinación (±90° con la inclinación máxima del rider), Velocidad GPS, A. lateral, Vibración, Acelerómetro y Giroscopio.\n" +
@@ -7007,11 +7009,16 @@ class MainActivity : Activity() {
     private fun formatAngle(value: Float): String = if (value.isNaN()) "—" else String.format(Locale.getDefault(), "%.1f°", value)
 
     /**
-     * Yaw del WT901 (referido al norte magnético) convertido a rumbo 0-360°.
-     * El yaw del sensor crece en sentido antihorario; la brújula debe crecer en sentido horario.
+     * Rumbo 0-360° para la brújula (0 = norte, 90 = este).
+     * El yaw del WT901 se invierte porque su ángulo crece en sentido antihorario. En los sensores
+     * del teléfono se usa el yaw interno tal cual (-azimut): así, girando a la derecha los grados
+     * aumentan y girando a la izquierda disminuyen.
      */
-    private fun magneticHeadingDeg(): Float =
-        if (yaw.isFinite()) (((-yaw) % 360f) + 360f) % 360f else Float.NaN
+    private fun magneticHeadingDeg(): Float {
+        if (!yaw.isFinite()) return Float.NaN
+        val raw = if (sensorSource == SENSOR_SOURCE_PHONE) yaw else -yaw
+        return (((raw % 360f) + 360f) % 360f)
+    }
 
     private fun formatHeading(heading: Float): String {
         if (heading.isNaN()) return "—"

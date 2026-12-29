@@ -1,4 +1,4 @@
-# RiderSense-Luky 1.4
+# RiderSense-Luky 1.5
 
 Aplicación Android para registrar y analizar la conducción en moto con un sensor inercial WT901 por Bluetooth LE o con los sensores del teléfono, usando el GPS del móvil para velocidad y recorrido.
 
@@ -8,7 +8,7 @@ Aplicación Android para registrar y analizar la conducción en moto con un sens
 
 ## Descargar e instalar
 
-1. Descarga el APK más reciente (`RiderSense-Luky-V-1.4.apk`) desde la página de releases.
+1. Descarga el APK más reciente (`RiderSense-Luky-V-1.5.apk`) desde la página de releases.
 2. Requisitos: Android 11 (API 30) o superior; GPS activado; Bluetooth LE solo si usas el WT901.
 3. Instala el APK permitiendo "Instalar apps desconocidas" si Android lo pide.
 4. Las actualizaciones se pueden comprobar desde la app en **INFORMACIÓN > Buscar actualización**.
