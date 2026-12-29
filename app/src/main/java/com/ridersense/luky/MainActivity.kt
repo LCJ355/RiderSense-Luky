@@ -123,6 +123,19 @@ class MainActivity : Activity() {
     private val phoneOrientation = FloatArray(3)
     /** Postura de montaje del móvil cuando la fuente es Teléfono (ver constantes PHONE_MOUNT_*). */
     private var phoneMount = PHONE_MOUNT_FLAT_FRONT
+    // Rumbo del teléfono: vector de rotación completo (con magnetómetro) o, si no hay, vector de juego.
+    private val phoneHeadingMatrix = FloatArray(9)
+    private val phoneHeadingRemapMatrix = FloatArray(9)
+    private val phoneHeadingOrientation = FloatArray(3)
+    private var phoneHeadingUsesMagnetometer = false
+    @Volatile
+    private var phoneMagneticAzimuth = Float.NaN
+    @Volatile
+    private var phoneRotationYaw = Float.NaN
+    // Actitud del teléfono (pitch/roll) calculada con la gravedad y suavizada con un paso bajo.
+    private var phoneGravitySensorActive = false
+    private var phoneSmoothRoll = Float.NaN
+    private var phoneSmoothPitch = Float.NaN
     private val nearbyDevices = linkedMapOf<String, BluetoothDevice>()
     private val nearbyRssi = mutableMapOf<String, Int>()
     /** Indica si el anuncio BLE del dispositivo incluye el servicio FFE5 del WT901. */
@@ -1154,7 +1167,9 @@ class MainActivity : Activity() {
                 5 -> {
                     content.addView(infoHeading("Versión instalada: $version"))
                     content.addView(infoParagraph(
-                        "V-1.7\n" +
+                        "V-1.8\n" +
+                            "• PITCH y roll del teléfono calculados con la gravedad (sensor de gravedad del sistema o acelerómetro, filtrada) y los ejes remapeados según la postura: desaparecen el sesgo de ~10° y las oscilaciones de los vectores de rotación de algunos móviles. El rumbo de la brújula sigue usando el vector de rotación completo.\n\n" +
+                            "V-1.7\n" +
                             "• Barra de PITCH fluida: el marcador se anima entre lecturas, la pantalla de Inicio se refresca a ~15 Hz y los sensores del teléfono se leen a 50 Hz.\n\n" +
                             "V-1.6\n" +
                             "• PITCH con los sensores del teléfono: se invierte el signo para que la columna suba cuando el móvil se inclina hacia arriba (+ arriba / − abajo). Con el WT901 no cambia.\n\n" +
@@ -4203,25 +4218,40 @@ class MainActivity : Activity() {
         toast("Postura del móvil: ${phoneMountLabel(clean)}")
     }
 
-    private val phoneRotationListener = object : SensorEventListener {
+    /**
+     * Rumbo del teléfono (vector de rotación con magnetómetro o, si no hay, vector de juego) para
+     * la brújula, el CSV y el detector de curvas. No se usa para pitch/roll: los vectores de
+     * actitud de algunos móviles (p. ej. MediaTek) dan un sesgo de varios grados respecto a la gravedad.
+     */
+    private val phoneHeadingListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
             if (!phoneSensorsActive || channelActive) return
             val values = event.values
             if (values.size < 3) return
-            SensorManager.getRotationMatrixFromVector(phoneRotationMatrix, values)
-            // Remapea los ejes del móvil a los de la moto según la postura de montaje: X lógico =
-            // derecha de la moto, Y lógico = avance y Z lógico = arriba. Así el pitch es el cabeceo
-            // y el roll la inclinación lateral aunque el móvil vaya vertical o en paisaje.
+            SensorManager.getRotationMatrixFromVector(phoneHeadingMatrix, values)
             val (axisX, axisY) = phoneAxisRemap(phoneMount)
-            SensorManager.remapCoordinateSystem(phoneRotationMatrix, axisX, axisY, phoneRemapMatrix)
-            SensorManager.getOrientation(phoneRemapMatrix, phoneOrientation)
-            val azimuth = Math.toDegrees(phoneOrientation[0].toDouble()).toFloat()
-            val pitchDeg = Math.toDegrees(phoneOrientation[1].toDouble()).toFloat()
-            val rollDeg = Math.toDegrees(phoneOrientation[2].toDouble()).toFloat()
+            SensorManager.remapCoordinateSystem(phoneHeadingMatrix, axisX, axisY, phoneHeadingRemapMatrix)
+            SensorManager.getOrientation(phoneHeadingRemapMatrix, phoneHeadingOrientation)
+            val azimuth = Math.toDegrees(phoneHeadingOrientation[0].toDouble()).toFloat()
             // El yaw de la app crece en sentido antihorario; el azimut de Android es horario.
-            // El pitch de Android es positivo con el borde superior hacia abajo; la app usa la
-            // convención + arriba / − abajo (columna PITCH) igual que con el WT901, así que se invierte.
-            publishPhoneOrientation(rollDeg, -pitchDeg, -azimuth)
+            phoneRotationYaw = -azimuth
+            if (phoneHeadingUsesMagnetometer) phoneMagneticAzimuth = azimuth
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) { }
+    }
+
+    /** Gravedad del teléfono (sensor de gravedad o acelerómetro): actitud estable de pitch y roll. */
+    private val phoneGravityListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (!phoneSensorsActive || channelActive) return
+            val v = event.values
+            if (v.size < 3) return
+            updatePhoneAttitude(
+                v[0] / SensorManager.GRAVITY_EARTH,
+                v[1] / SensorManager.GRAVITY_EARTH,
+                v[2] / SensorManager.GRAVITY_EARTH
+            )
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) { }
@@ -4235,6 +4265,8 @@ class MainActivity : Activity() {
             phoneAxG = v[0] / SensorManager.GRAVITY_EARTH
             phoneAyG = v[1] / SensorManager.GRAVITY_EARTH
             phoneAzG = v[2] / SensorManager.GRAVITY_EARTH
+            // Sin sensor de gravedad propio, el acelerómetro también calcula la actitud en reposo.
+            if (!phoneGravitySensorActive) updatePhoneAttitude(phoneAxG, phoneAyG, phoneAzG)
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) { }
@@ -4255,29 +4287,96 @@ class MainActivity : Activity() {
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) { }
     }
 
+    /**
+     * Calcula roll y pitch a partir de la gravedad en los ejes de la moto según la postura, los
+     * suaviza con un paso bajo y publica la muestra con el yaw del rumbo. Convención de la app:
+     * roll = giro alrededor del avance y pitch = cabeceo (+ arriba).
+     */
+    private fun updatePhoneAttitude(ax: Float, ay: Float, az: Float) {
+        val attitude = phoneGravityAttitude(ax, ay, az) ?: return
+        val rollG = attitude.first
+        val pitchG = attitude.second
+        phoneSmoothRoll = if (phoneSmoothRoll.isFinite()) {
+            phoneSmoothRoll + (rollG - phoneSmoothRoll) * PHONE_GRAVITY_ALPHA
+        } else rollG
+        phoneSmoothPitch = if (phoneSmoothPitch.isFinite()) {
+            phoneSmoothPitch + (pitchG - phoneSmoothPitch) * PHONE_GRAVITY_ALPHA
+        } else pitchG
+        publishPhoneOrientation(phoneSmoothRoll, phoneSmoothPitch, phoneRotationYaw)
+    }
+
+    /**
+     * Roll y pitch (grados) de la gravedad medida en ejes del móvil, remapeada a los ejes de la moto.
+     * En reposo el acelerómetro (y el sensor de gravedad) miden la reacción al peso, hacia arriba.
+     * Devuelve null si la lectura no es fiable (aceleración casi horizontal o invertida).
+     */
+    private fun phoneGravityAttitude(ax: Float, ay: Float, az: Float): Pair<Float, Float>? {
+        if (!ax.isFinite() || !ay.isFinite() || !az.isFinite()) return null
+        val (axisX, axisY) = phoneAxisRemap(phoneMount)
+        val ex = phoneAxisVector(axisX)
+        val ey = phoneAxisVector(axisY)
+        val ez = floatArrayOf(
+            ex[1] * ey[2] - ex[2] * ey[1],
+            ex[2] * ey[0] - ex[0] * ey[2],
+            ex[0] * ey[1] - ex[1] * ey[0]
+        )
+        val aRight = ax * ex[0] + ay * ex[1] + az * ex[2]
+        val aForward = ax * ey[0] + ay * ey[1] + az * ey[2]
+        val aUp = ax * ez[0] + ay * ez[1] + az * ez[2]
+        if (aUp <= 0.05f) return null
+        // Convención de la app (+ arriba): pitch positivo con el borde superior levantado.
+        val roll = Math.toDegrees(atan2(-aRight.toDouble(), aUp.toDouble())).toFloat().coerceIn(-90f, 90f)
+        val pitch = Math.toDegrees(atan2(aForward.toDouble(), aUp.toDouble())).toFloat().coerceIn(-90f, 90f)
+        return roll to pitch
+    }
+
+    /** Vector unitario en ejes del móvil del eje lógico indicado por una constante AXIS_* de Android. */
+    private fun phoneAxisVector(axis: Int): FloatArray = when (axis) {
+        SensorManager.AXIS_X -> floatArrayOf(1f, 0f, 0f)
+        SensorManager.AXIS_Y -> floatArrayOf(0f, 1f, 0f)
+        SensorManager.AXIS_Z -> floatArrayOf(0f, 0f, 1f)
+        SensorManager.AXIS_MINUS_X -> floatArrayOf(-1f, 0f, 0f)
+        SensorManager.AXIS_MINUS_Y -> floatArrayOf(0f, -1f, 0f)
+        else -> floatArrayOf(0f, 0f, -1f)
+    }
+
     private fun startPhoneSensors() {
         if (sensorSource != SENSOR_SOURCE_PHONE) return
         if (phoneSensorsActive || channelActive || bluetoothGatt != null) return
-        val rotation = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-            ?: sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
-        if (rotation == null) {
+        val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (accel == null) {
             phoneFallbackStatus = false
             return
         }
+        // Actitud: sensor de gravedad del sistema (o acelerómetro). Rumbo: vector de rotación
+        // completo (con magnetómetro) o, si no hay, vector de juego.
+        val gravity = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
+        val rotation = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        val game = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        val heading = rotation ?: game
         resetImuStreamState()
+        phoneHeadingUsesMagnetometer = rotation != null
+        phoneGravitySensorActive = gravity != null
+        phoneMagneticAzimuth = Float.NaN
+        phoneRotationYaw = Float.NaN
+        phoneSmoothRoll = Float.NaN
+        phoneSmoothPitch = Float.NaN
         phoneAxG = Float.NaN; phoneAyG = Float.NaN; phoneAzG = Float.NaN
         phoneGxDps = Float.NaN; phoneGyDps = Float.NaN; phoneGzDps = Float.NaN
-        // 50 Hz en los tres sensores: la columna de PITCH, el medidor de roll y la brújula reciben
+        // 50 Hz en todos los sensores: la columna de PITCH, el medidor de roll y la brújula reciben
         // lecturas más frecuentes y se mueven con más suavidad.
-        val registered = sensorManager.registerListener(
-            phoneRotationListener, rotation, SensorManager.SENSOR_DELAY_GAME
+        val accelRegistered = sensorManager.registerListener(
+            phoneAccelListener, accel, SensorManager.SENSOR_DELAY_GAME
         )
-        if (!registered) {
+        if (!accelRegistered) {
             phoneFallbackStatus = false
             return
         }
-        sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-            sensorManager.registerListener(phoneAccelListener, it, SensorManager.SENSOR_DELAY_GAME)
+        if (gravity != null) {
+            sensorManager.registerListener(phoneGravityListener, gravity, SensorManager.SENSOR_DELAY_GAME)
+        }
+        if (heading != null) {
+            sensorManager.registerListener(phoneHeadingListener, heading, SensorManager.SENSOR_DELAY_GAME)
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
             sensorManager.registerListener(phoneGyroListener, it, SensorManager.SENSOR_DELAY_GAME)
@@ -4289,9 +4388,11 @@ class MainActivity : Activity() {
 
     private fun stopPhoneSensors() {
         if (!phoneSensorsActive) return
-        sensorManager.unregisterListener(phoneRotationListener)
+        sensorManager.unregisterListener(phoneHeadingListener)
+        sensorManager.unregisterListener(phoneGravityListener)
         sensorManager.unregisterListener(phoneAccelListener)
         sensorManager.unregisterListener(phoneGyroListener)
+        phoneGravitySensorActive = false
         phoneSensorsActive = false
         phoneFallbackStatus = false
     }
@@ -4334,6 +4435,10 @@ class MainActivity : Activity() {
         q0 = Float.NaN; q1 = Float.NaN; q2 = Float.NaN; q3 = Float.NaN
         roll = Float.NaN; pitch = Float.NaN; yaw = Float.NaN
         rollRaw = Float.NaN; pitchRaw = Float.NaN
+        phoneMagneticAzimuth = Float.NaN
+        phoneRotationYaw = Float.NaN
+        phoneSmoothRoll = Float.NaN
+        phoneSmoothPitch = Float.NaN
         curveDetector.resetSession()
         curveSnapshot = CurveDetector.Snapshot.EMPTY
         previousYaw = Float.NaN
@@ -7018,13 +7123,20 @@ class MainActivity : Activity() {
 
     /**
      * Rumbo 0-360° para la brújula (0 = norte, 90 = este).
-     * El yaw del WT901 se invierte porque su ángulo crece en sentido antihorario. En los sensores
-     * del teléfono se usa el yaw interno tal cual (-azimut): así, girando a la derecha los grados
-     * aumentan y girando a la izquierda disminuyen.
+     * El yaw del WT901 se invierte porque su ángulo crece en sentido antihorario. En el teléfono se
+     * usa el azimut magnético del vector de rotación completo con el mismo signo que en la V-1.5
+     * (-azimut): girando a la derecha los grados aumentan y a la izquierda disminuyen. Si el móvil
+     * no tiene magnetómetro, se recurre al yaw del vector de actitud.
      */
     private fun magneticHeadingDeg(): Float {
-        if (!yaw.isFinite()) return Float.NaN
-        val raw = if (sensorSource == SENSOR_SOURCE_PHONE) yaw else -yaw
+        val raw: Float
+        if (sensorSource == SENSOR_SOURCE_PHONE) {
+            val azimuth = phoneMagneticAzimuth
+            raw = if (azimuth.isFinite()) -azimuth else yaw
+        } else {
+            raw = -yaw
+        }
+        if (!raw.isFinite()) return Float.NaN
         return (((raw % 360f) + 360f) % 360f)
     }
 
@@ -7122,6 +7234,8 @@ class MainActivity : Activity() {
         private const val CONNECTION_TIMEOUT_MS = 10_000L
         /** Refresco de la interfaz en vivo en Inicio/Ver/Configuración: 66 ms (≈15 Hz). */
         private const val UI_REFRESH_MS = 66L
+        /** Paso bajo de la actitud por gravedad del teléfono (≈0,15 s de respuesta a 50 Hz). */
+        private const val PHONE_GRAVITY_ALPHA = 0.25f
         /** Periodo de muestreo de las gráficas en vivo: 50 ms (20 Hz). */
         private const val SAMPLE_INTERVAL_MS = 50L
         /** Cada cuántas muestras (2 × 50 ms) se repintan las gráficas y se refrescan los textos. */

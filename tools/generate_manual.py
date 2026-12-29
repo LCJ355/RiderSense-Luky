@@ -165,7 +165,7 @@ class ManualDoc(BaseDocTemplate):
             rightMargin=MARGIN_X,
             topMargin=MARGIN_TOP,
             bottomMargin=MARGIN_BOTTOM,
-            title="RiderSense-Luky - Manual de instalación, uso y configuración (V-1.7)",
+            title="RiderSense-Luky - Manual de instalación, uso y configuración (V-1.8)",
             author="RiderSense-Luky",
             subject="Manual de usuario",
             **kwargs,
@@ -191,7 +191,7 @@ class ManualDoc(BaseDocTemplate):
         canv.setFont("Helvetica-Bold", 9)
         canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 1.85 * cm, "MANUAL DE USUARIO")
         canv.setFont("Helvetica", 9)
-        canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 2.35 * cm, "V-1.7")
+        canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 2.35 * cm, "V-1.8")
         canv.restoreState()
 
     def draw_body(self, canv, doc):
@@ -207,7 +207,7 @@ class ManualDoc(BaseDocTemplate):
         canv.setFillColor(MUTED)
         canv.drawRightString(
             PAGE_W - doc.rightMargin, PAGE_H - 1.08 * cm,
-            "Manual de instalaci\u00f3n, uso y configuraci\u00f3n \u00b7 V-1.7",
+            "Manual de instalaci\u00f3n, uso y configuraci\u00f3n \u00b7 V-1.8",
         )
         canv.setFont("Helvetica", 7.5)
         canv.drawString(doc.leftMargin, 0.78 * cm, "github.com/LCJ355/RiderSense-Luky")
@@ -239,7 +239,7 @@ def build_story():
     ))
     story.append(Spacer(1, 0.9 * cm))
     cover_info = Table(
-        [[P("<b>Versi\u00f3n de la aplicaci\u00f3n</b><br/>RiderSense-Luky 1.7 (V-1.7)", "CoverInfo"),
+        [[P("<b>Versi\u00f3n de la aplicaci\u00f3n</b><br/>RiderSense-Luky 1.8 (V-1.8)", "CoverInfo"),
           P("<b>Requisitos</b><br/>Android 11 o superior, GPS y Bluetooth LE (opcional WT901)", "CoverInfo")],
          [P("<b>Repositorio</b><br/>github.com/LCJ355/RiderSense-Luky", "CoverInfo"),
           P("<b>Descargas y actualizaciones</b><br/>github.com/LCJ355/RiderSense-Luky/releases", "CoverInfo")]],
@@ -292,8 +292,12 @@ def build_story():
         "proceden siempre del <b>GPS del tel\u00e9fono</b>. El cambio de fuente es expl\u00edcito: la app "
         "nunca salta de una a otra por su cuenta.",
     ))
-    story.append(P("1.2 Novedades de la versión 1.7", "H2"))
+    story.append(P("1.2 Novedades de la versión 1.8", "H2"))
     story.extend(bullets([
+        "<b>PITCH y roll del teléfono</b> calculados con la gravedad (sensor de gravedad del sistema o "
+        "acelerómetro, filtrada) y los ejes remapeados según la postura: se eliminan el sesgo de ~10° y las "
+        "oscilaciones de los vectores de rotación de algunos móviles; el rumbo sigue usando el vector de "
+        "rotación completo.",
         "<b>Barra de PITCH más fluida:</b> el marcador se anima entre lecturas, la pantalla de Inicio se "
         "refresca a ~15 Hz y, con la fuente Teléfono, los sensores se leen a 50 Hz.",
         "<b>PITCH con los sensores del teléfono:</b> se invierte el signo para que la columna suba "
@@ -339,7 +343,7 @@ def build_story():
     story.append(P("2.2 Descargar la aplicaci\u00f3n", "H2"))
     story.append(P(
         "El APK oficial se publica en GitHub: <b>github.com/LCJ355/RiderSense-Luky/releases</b>. "
-        "Descarga el archivo <b>RiderSense-Luky-V-1.7.apk</b> de la \u00faltima release. "
+        "Descarga el archivo <b>RiderSense-Luky-V-1.8.apk</b> de la \u00faltima release. "
         "Tambi\u00e9n puedes actualizar desde la propia app en <b>INFORMACI\u00d3N > Buscar actualizaci\u00f3n</b>, "
         "que compara la versi\u00f3n instalada con la publicada y ofrece el enlace de descarga del APK.",
     ))
@@ -470,6 +474,10 @@ def build_story():
         "vaya de pie o en paisaje.",
         "Con el teléfono, el <b>PITCH</b> se invierte para que la columna suba cuando el móvil se "
         "inclina hacia arriba (convención + arriba / − abajo); con el WT901 se mantiene su convención.",
+        "<b>Actitud por gravedad:</b> el PITCH y el roll se calculan con la gravedad del móvil (sensor de "
+        "gravedad del sistema o acelerómetro) y se filtran; el rumbo de la brújula se toma del vector de "
+        "rotación completo. Así la inclinación no arrastra el sesgo de los vectores de rotación de algunos "
+        "móviles.",
     ]))
     story.append(P("4.3 Nivelador «Poner a 0»", "H2"))
     story.append(P(
@@ -841,7 +849,7 @@ def build_story():
     ))
     story.append(Spacer(1, 0.4 * cm))
     story.append(P(
-        "RiderSense-Luky V-1.7 · Manual generado para acompañar a la release V-1.7. "
+        "RiderSense-Luky V-1.8 · Manual generado para acompañar a la release V-1.8. "
         "Conduce con precauci\u00f3n y no manipules el m\u00f3vil mientras est\u00e1s en marcha.",
         "Caption",
     ))
