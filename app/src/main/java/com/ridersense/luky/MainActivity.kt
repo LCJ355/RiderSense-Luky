@@ -1154,7 +1154,9 @@ class MainActivity : Activity() {
                 5 -> {
                     content.addView(infoHeading("Versión instalada: $version"))
                     content.addView(infoParagraph(
-                        "V-1.5\n" +
+                        "V-1.6\n" +
+                            "• PITCH con los sensores del teléfono: se invierte el signo para que la columna suba cuando el móvil se inclina hacia arriba (+ arriba / − abajo). Con el WT901 no cambia.\n\n" +
+                            "V-1.5\n" +
                             "• Brújula con los sensores del teléfono: con el móvil plano y la pantalla hacia arriba, al girar a la derecha los grados aumentan y al girar a la izquierda disminuyen, en el mismo sentido que la aguja.\n\n" +
                             "V-1.4\n" +
                             "• Brújula: la aguja roja apunta al rumbo magnético y gira en el mismo sentido que la moto; al girar a la derecha, la aguja gira a la derecha y los grados aumentan (N=0°, E=90°, S=180°, O=270°).\n\n" +
@@ -4215,7 +4217,9 @@ class MainActivity : Activity() {
             val pitchDeg = Math.toDegrees(phoneOrientation[1].toDouble()).toFloat()
             val rollDeg = Math.toDegrees(phoneOrientation[2].toDouble()).toFloat()
             // El yaw de la app crece en sentido antihorario; el azimut de Android es horario.
-            publishPhoneOrientation(rollDeg, pitchDeg, -azimuth)
+            // El pitch de Android es positivo con el borde superior hacia abajo; la app usa la
+            // convención + arriba / − abajo (columna PITCH) igual que con el WT901, así que se invierte.
+            publishPhoneOrientation(rollDeg, -pitchDeg, -azimuth)
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) { }

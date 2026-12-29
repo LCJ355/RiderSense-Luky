@@ -1,4 +1,4 @@
-# RiderSense-Luky 1.5
+# RiderSense-Luky 1.6
 
 Aplicación Android para registrar y analizar la conducción en moto con un sensor inercial WT901 por Bluetooth LE o con los sensores del teléfono, usando el GPS del móvil para velocidad y recorrido.
 
@@ -8,7 +8,7 @@ Aplicación Android para registrar y analizar la conducción en moto con un sens
 
 ## Descargar e instalar
 
-1. Descarga el APK más reciente (`RiderSense-Luky-V-1.5.apk`) desde la página de releases.
+1. Descarga el APK más reciente (`RiderSense-Luky-V-1.6.apk`) desde la página de releases.
 2. Requisitos: Android 11 (API 30) o superior; GPS activado; Bluetooth LE solo si usas el WT901.
 3. Instala el APK permitiendo "Instalar apps desconocidas" si Android lo pide.
 4. Las actualizaciones se pueden comprobar desde la app en **INFORMACIÓN > Buscar actualización**.
@@ -16,7 +16,7 @@ Aplicación Android para registrar y analizar la conducción en moto con un sens
 ## Funciones principales
 
 - **Inicio:** medidor de inclinación (roll) con pitch vertical, marcas de máximos/mínimos, brújula magnética (la aguja roja apunta al rumbo: al girar a la derecha la aguja gira a la derecha y los grados aumentan, con N=0°, E=90°, S=180° y O=270°), velocidad GPS, cambio manual de fuente de sensor (WT901 BLE o teléfono) y grabación con cronómetro.
-- **Sensor:** nivelador a 0°, conexión BLE con el WT901 y edición de sus parámetros: frecuencia (10/20/50 Hz), 9/6 ejes y datos emitidos (aceleración, giroscopio, ángulos, magnetómetro). Con la fuente Teléfono se elige la **postura del móvil** (plano con el borde superior al frente o hacia ti, paisaje izquierda/derecha o vertical con la pantalla al rider o al frente) y se remapean los ejes a los de la moto para que el PITCH sea siempre el cabeceo y el roll la inclinación lateral; la nivelación a 0° se guarda por separado para el WT901 y para el teléfono.
+- **Sensor:** nivelador a 0°, conexión BLE con el WT901 y edición de sus parámetros: frecuencia (10/20/50 Hz), 9/6 ejes y datos emitidos (aceleración, giroscopio, ángulos, magnetómetro). Con la fuente Teléfono se elige la **postura del móvil** (plano con el borde superior al frente o hacia ti, paisaje izquierda/derecha o vertical con la pantalla al rider o al frente) y se remapean los ejes a los de la moto para que el PITCH sea siempre el cabeceo y el roll la inclinación lateral; con el teléfono el signo del PITCH se invierte para que suba cuando el móvil se inclina hacia arriba (el WT901 conserva su convención); la nivelación a 0° se guarda por separado para el WT901 y para el teléfono.
 - **Rutas:** lista con selección múltiple, analizar, borrar, compartir CSV, exportar/importar ZIP, comparar (2–3 rutas en un diálogo propio con tabla y gráficas superpuestas) y borrar todas.
 - **Grabación:** servicio en primer plano que sigue grabando con la pantalla apagada; guarda CSV con GPS e IMU. La grabación se detiene si se cierra la app con Atrás o se retira la tarea, porque el IMU depende de la pantalla activa. Solo se aceptan fixes GPS con precisión de hasta 30 m y recientes; si el GPS cesa, la velocidad vuelve a «—» en unos 5 s.
 - **Ver:** gráficas en vivo a 20 Hz en ventanas de 15/30/60 s, o tabla de lecturas en modo texto. Por defecto muestra Inclinación (Roll y Pitch, ±90°, con líneas de la inclinación máxima del rider), Velocidad GPS (con máximo de la ventana), Aceleración lateral (`tan(roll)`, siempre que haya inclinación) y Vibración (RMS de los últimos 500 ms, con línea del umbral configurado); «Elegir gráficas» permite activar también Acelerómetro (módulo) y Giroscopio (eje Z) y recuerda la selección. Botón «Pausar/Reanudar», eje de tiempo relativo («-30 s … ahora»), arrastre horizontal y pellizco para revisar hasta 125 s de historial, y doble toque para volver al directo. Cada tarjeta muestra el valor actual por serie y un aviso si no hay sensor o señal GPS.
