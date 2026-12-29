@@ -1,5 +1,6 @@
 package com.ridersense.luky
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -11,6 +12,7 @@ import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.View
 import java.util.Locale
+import kotlin.math.abs
 
 /** Columna vertical de PITCH (-60° a +60°) con el mismo degradado que el medidor de inclinación. */
 class PitchBarView @JvmOverloads constructor(
@@ -50,7 +52,11 @@ class PitchBarView @JvmOverloads constructor(
         color = Color.argb(235, 244, 247, 245)
     }
 
+    /** Último objetivo recibido del sensor (grados ya limitados a ±60). */
     private var pitch: Float? = null
+    /** Posición dibujada del marcador; se anima hacia [pitch] para que la columna no dé saltos. */
+    private var displayedPitch: Float? = null
+    private var animator: ValueAnimator? = null
     private var peakPitchMin: Float? = null
     private var peakPitchMax: Float? = null
     private var barLeft = 0f
@@ -61,9 +67,30 @@ class PitchBarView @JvmOverloads constructor(
         val clamped = value?.takeIf { it.isFinite() }?.coerceIn(MIN_DEG, MAX_DEG)
         if (clamped == pitch) return
         pitch = clamped
-        contentDescription = if (clamped == null) "Pitch sin datos"
-        else String.format(Locale.US, "Pitch %.0f grados", clamped)
-        invalidate()
+        if (clamped == null) {
+            animator?.cancel()
+            animator = null
+            displayedPitch = null
+            contentDescription = "Pitch sin datos"
+            invalidate()
+            return
+        }
+        contentDescription = String.format(Locale.US, "Pitch %.0f grados", clamped)
+        animator?.cancel()
+        val start = displayedPitch
+        if (start == null || abs(clamped - start) < 0.05f) {
+            displayedPitch = clamped
+            invalidate()
+            return
+        }
+        animator = ValueAnimator.ofFloat(start, clamped).apply {
+            duration = ANIMATION_MS
+            addUpdateListener {
+                displayedPitch = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
     }
 
     /** Fija los máximos alcanzados de pitch (mínimo y máximo) para dibujar pequeñas marcas. */
@@ -116,13 +143,19 @@ class PitchBarView @JvmOverloads constructor(
         peakPitchMin?.let { drawPeakMark(canvas, it) }
         peakPitchMax?.let { drawPeakMark(canvas, it) }
 
-        // Marcador blanco del pitch actual.
-        pitch?.let { value ->
+        // Marcador blanco del pitch actual (en su posición animada).
+        displayedPitch?.let { value ->
             val y = yFor(value)
             val cx = barRect.centerX()
             canvas.drawCircle(cx, y, 6.5f * density, markerOutlinePaint)
             canvas.drawCircle(cx, y, 4.3f * density, markerPaint)
         }
+    }
+
+    override fun onDetachedFromWindow() {
+        animator?.cancel()
+        animator = null
+        super.onDetachedFromWindow()
     }
 
     private fun drawPeakMark(canvas: Canvas, degrees: Float) {
@@ -146,6 +179,8 @@ class PitchBarView @JvmOverloads constructor(
     companion object {
         private const val MIN_DEG = -60f
         private const val MAX_DEG = 60f
+        /** Duración de la transición del marcador entre dos lecturas (igual que el medidor de roll). */
+        private const val ANIMATION_MS = 200L
         private val GRADIENT_COLORS = intArrayOf(
             Color.rgb(235, 70, 62),
             Color.rgb(245, 190, 64),

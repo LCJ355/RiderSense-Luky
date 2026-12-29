@@ -1154,7 +1154,9 @@ class MainActivity : Activity() {
                 5 -> {
                     content.addView(infoHeading("Versión instalada: $version"))
                     content.addView(infoParagraph(
-                        "V-1.6\n" +
+                        "V-1.7\n" +
+                            "• Barra de PITCH fluida: el marcador se anima entre lecturas, la pantalla de Inicio se refresca a ~15 Hz y los sensores del teléfono se leen a 50 Hz.\n\n" +
+                            "V-1.6\n" +
                             "• PITCH con los sensores del teléfono: se invierte el signo para que la columna suba cuando el móvil se inclina hacia arriba (+ arriba / − abajo). Con el WT901 no cambia.\n\n" +
                             "V-1.5\n" +
                             "• Brújula con los sensores del teléfono: con el móvil plano y la pantalla hacia arriba, al girar a la derecha los grados aumentan y al girar a la izquierda disminuyen, en el mismo sentido que la aguja.\n\n" +
@@ -4265,18 +4267,20 @@ class MainActivity : Activity() {
         resetImuStreamState()
         phoneAxG = Float.NaN; phoneAyG = Float.NaN; phoneAzG = Float.NaN
         phoneGxDps = Float.NaN; phoneGyDps = Float.NaN; phoneGzDps = Float.NaN
+        // 50 Hz en los tres sensores: la columna de PITCH, el medidor de roll y la brújula reciben
+        // lecturas más frecuentes y se mueven con más suavidad.
         val registered = sensorManager.registerListener(
-            phoneRotationListener, rotation, SensorManager.SENSOR_DELAY_UI
+            phoneRotationListener, rotation, SensorManager.SENSOR_DELAY_GAME
         )
         if (!registered) {
             phoneFallbackStatus = false
             return
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-            sensorManager.registerListener(phoneAccelListener, it, SensorManager.SENSOR_DELAY_UI)
+            sensorManager.registerListener(phoneAccelListener, it, SensorManager.SENSOR_DELAY_GAME)
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
-            sensorManager.registerListener(phoneGyroListener, it, SensorManager.SENSOR_DELAY_UI)
+            sensorManager.registerListener(phoneGyroListener, it, SensorManager.SENSOR_DELAY_GAME)
         }
         phoneSensorsActive = true
         phoneFallbackStatus = true
@@ -4458,7 +4462,7 @@ class MainActivity : Activity() {
         // En Rutas y Análisis no hay lecturas en vivo que refrescar.
         if (currentScreen != SCREEN_HOME && currentScreen != SCREEN_VIEW && currentScreen != SCREEN_SETTINGS) return
         if (uiRefreshQueued.compareAndSet(false, true)) {
-            handler.postDelayed(uiRefreshRunnable, 200L)
+            handler.postDelayed(uiRefreshRunnable, UI_REFRESH_MS)
         }
     }
 
@@ -7116,6 +7120,8 @@ class MainActivity : Activity() {
         private const val ACTION_GPS = "gps"
         private const val ACTION_LIVE_GPS = "live_gps"
         private const val CONNECTION_TIMEOUT_MS = 10_000L
+        /** Refresco de la interfaz en vivo en Inicio/Ver/Configuración: 66 ms (≈15 Hz). */
+        private const val UI_REFRESH_MS = 66L
         /** Periodo de muestreo de las gráficas en vivo: 50 ms (20 Hz). */
         private const val SAMPLE_INTERVAL_MS = 50L
         /** Cada cuántas muestras (2 × 50 ms) se repintan las gráficas y se refrescan los textos. */
