@@ -86,7 +86,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.roundToInt
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), RecorderBridge.Listener {
     private val lime = Color.rgb(190, 245, 75)
     private val background = Color.rgb(12, 16, 20)
     private val panelTop = Color.rgb(27, 35, 43)
@@ -284,6 +284,10 @@ class MainActivity : Activity() {
     private lateinit var viewScroll: ScrollView
     private lateinit var settingsScroll: ScrollView
     private lateinit var routesScroll: ScrollView
+    private lateinit var screenHost: FrameLayout
+    /** Patrón de los nombres de ruta (evita recompilar la expresión regular en cada llamada). */
+    private val rideNameRegex = Regex("^Rider_(.+)_([0-9]{8}_[0-9]{6})$")
+    private val HEX_LOWER = "0123456789abcdef".toCharArray()
     // Cabecera de Inicio
     private lateinit var homeSensorNotice: LinearLayout
     private lateinit var homeNoticeDot: View
@@ -481,55 +485,52 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Solo cambios del proveedor GPS del sistema; los avisos internos llegan por RecorderBridge. */
     private val appReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            when (intent?.action) {
-                RideRecorderService.ACTION_LOCATION_UPDATE -> {
-                    val lat = intent.getDoubleExtra("lat", 0.0)
-                    val lon = intent.getDoubleExtra("lon", 0.0)
-                    if (lat != 0.0 || lon != 0.0) {
-                        applyGpsFix(lat, lon, intent.getFloatExtra("speed", -1f), intent.getFloatExtra("accuracy", -1f))
-                    }
-                }
-                RideRecorderService.ACTION_RECORDING_ERROR -> {
-                    val message = intent.getStringExtra("message")
-                        ?: "No se pudo escribir la ruta en el almacenamiento."
-                    toast(message)
-                }
-                RideRecorderService.ACTION_RECORDING_CHANGED -> {
-                    isRecording = intent.getBooleanExtra("recording", false)
-                    recordingActive = isRecording
-                    if (isRecording) {
-                        // Nueva sesión: reinicia detector/contadores de curva para que los ids sean por ruta.
-                        curveDetector.resetSession()
-                        curveSnapshot = CurveDetector.Snapshot.EMPTY
-                        previousYaw = Float.NaN
-                        fusedYawDelta = 0f
-                        resetPeaks()
-                        recordingStartedElapsed = prefs.getLong(RideRecorderService.KEY_STARTED_ELAPSED, SystemClock.elapsedRealtime())
-                        startTimerTicker()
-                        stopLiveGps()
-                    } else {
-                        stopTimerTicker()
-                        startLiveGps()
-                    }
-                    updateRideButton()
-                    refreshRides()
-                    updateGpsSection()
-                }
-                LocationManager.PROVIDERS_CHANGED_ACTION -> {
-                    // Si el usuario apaga o enciende el GPS desde los ajustes rápidos, se refresca el estado.
-                    if (!isGpsProviderEnabled()) {
-                        stopLiveGps()
-                        if (!isRecording) clearGpsState()
-                    } else if (resumed) {
-                        startLiveGps()
-                    }
-                    updateGpsSection()
-                    refreshMetrics()
-                }
+            if (intent?.action != LocationManager.PROVIDERS_CHANGED_ACTION) return
+            // Si el usuario apaga o enciende el GPS desde los ajustes rápidos, se refresca el estado.
+            if (!isGpsProviderEnabled()) {
+                stopLiveGps()
+                if (!isRecording) clearGpsState()
+            } else if (resumed) {
+                startLiveGps()
             }
+            updateGpsSection()
+            refreshMetrics()
         }
+    }
+
+    // --- Avisos del servicio de grabación (mismo proceso, sin Broadcast) ---
+
+    override fun onRecordingChanged(recording: Boolean, file: String?) {
+        isRecording = recording
+        recordingActive = recording
+        if (recording) {
+            // Nueva sesión: reinicia detector/contadores de curva para que los ids sean por ruta.
+            curveDetector.resetSession()
+            curveSnapshot = CurveDetector.Snapshot.EMPTY
+            previousYaw = Float.NaN
+            fusedYawDelta = 0f
+            resetPeaks()
+            recordingStartedElapsed = prefs.getLong(RideRecorderService.KEY_STARTED_ELAPSED, SystemClock.elapsedRealtime())
+            startTimerTicker()
+            stopLiveGps()
+        } else {
+            stopTimerTicker()
+            startLiveGps()
+        }
+        updateRideButton()
+        refreshRides()
+        updateGpsSection()
+    }
+
+    override fun onRecordingError(message: String) {
+        toast(message)
+    }
+
+    override fun onLocationUpdate(lat: Double, lon: Double, speedKmh: Float, accuracy: Float) {
+        if (lat != 0.0 || lon != 0.0) applyGpsFix(lat, lon, speedKmh, accuracy)
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -632,8 +633,11 @@ class MainActivity : Activity() {
 
         @Deprecated("Legacy callback retained for Android 11-12")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            if (gatt !== bluetoothGatt) return
             @Suppress("DEPRECATION")
-            characteristic.value?.let(::consumeSensorBytes)
+            val value = characteristic.value ?: return
+            // Parser, detector y estado IMU se procesan en el hilo principal, igual que sus resets.
+            handler.post { consumeSensorBytes(value) }
         }
 
         override fun onCharacteristicChanged(
@@ -641,7 +645,8 @@ class MainActivity : Activity() {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            consumeSensorBytes(value)
+            if (gatt !== bluetoothGatt) return
+            handler.post { consumeSensorBytes(value) }
         }
     }
 
@@ -674,6 +679,7 @@ class MainActivity : Activity() {
         registerAppReceiver()
         maybeReconnectLast()
         handleImportedRoute()
+        RecorderBridge.listener = this
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -684,13 +690,18 @@ class MainActivity : Activity() {
 
     private fun handleImportedRoute() {
         val path = intent?.getStringExtra("imported_route") ?: return
-        val file = File(path)
-        if (file.exists()) {
+        // Solo se aceptan CSV regulares dentro de la carpeta privada de rutas de la app.
+        val file = try { File(path).canonicalFile } catch (_: Exception) { return }
+        val ridesDir = try { File(filesDir, "rides").canonicalFile } catch (_: Exception) { return }
+        val inside = file.path.startsWith(ridesDir.path + File.separator)
+        if (!inside || !file.isFile || !file.extension.equals("csv", true)) {
             intent?.removeExtra("imported_route")
-            refreshRides()
-            showScreen(SCREEN_ROUTES)
-            toast("Ruta recibida: ${formatRideName(file)}")
+            return
         }
+        intent?.removeExtra("imported_route")
+        refreshRides()
+        showScreen(SCREEN_ROUTES)
+        toast("Ruta recibida: ${formatRideName(file)}")
     }
 
     override fun onResume() {
@@ -744,6 +755,7 @@ class MainActivity : Activity() {
         handler.removeCallbacksAndMessages(null)
         if (isScanning) stopScan()
         closeGatt()
+        if (RecorderBridge.listener === this) RecorderBridge.listener = null
         try { unregisterReceiver(appReceiver) } catch (_: Exception) { }
         super.onDestroy()
     }
@@ -813,25 +825,40 @@ class MainActivity : Activity() {
                 insets
             }
         }
-        val host = FrameLayout(this)
+        screenHost = FrameLayout(this)
+        // Inicio es la pantalla inicial; Ver, Configuración y Rutas se construyen al mostrarse.
         homeScroll = screenScroll(buildHomeContent())
-        viewScroll = screenScroll(buildViewContent())
-        settingsScroll = screenScroll(buildSettingsContent())
-        routesScroll = screenScroll(buildRoutesContent())
         analysisContent = screenContent()
         analysisScroll = screenScroll(analysisContent)
-        host.addView(homeScroll)
-        host.addView(viewScroll)
-        host.addView(settingsScroll)
-        host.addView(routesScroll)
-        host.addView(analysisScroll)
-        root.addView(host, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        screenHost.addView(homeScroll)
+        screenHost.addView(analysisScroll)
+        root.addView(screenHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         bottomDock = buildDock()
         root.addView(bottomDock, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         setContentView(root)
         updateRideButton()
         showScreen(SCREEN_HOME, animate = false)
+    }
+
+    /** Construye cada pantalla la primera vez que se muestra: arranque más rápido y menos memoria. */
+    private fun ensureScreen(screen: Int) {
+        if (!::screenHost.isInitialized) return
+        when (screen) {
+            SCREEN_VIEW -> if (!::viewScroll.isInitialized) {
+                viewScroll = screenScroll(buildViewContent())
+                screenHost.addView(viewScroll)
+            }
+            SCREEN_SETTINGS -> if (!::settingsScroll.isInitialized) {
+                settingsScroll = screenScroll(buildSettingsContent())
+                screenHost.addView(settingsScroll)
+            }
+            SCREEN_ROUTES -> if (!::routesScroll.isInitialized) {
+                routesScroll = screenScroll(buildRoutesContent())
+                screenHost.addView(routesScroll)
+            }
+            else -> Unit
+        }
     }
 
     private fun screenScroll(content: LinearLayout) = ScrollView(this).apply {
@@ -1167,7 +1194,12 @@ class MainActivity : Activity() {
                 5 -> {
                     content.addView(infoHeading("Versión instalada: $version"))
                     content.addView(infoParagraph(
-                        "V-1.8\n" +
+                        "V-1.9\n" +
+                            "• Grabación: las muestras IMU se formatean y escriben en un hilo dedicado, sin Broadcast de alta frecuencia; menos consumo y más fluidez.\n" +
+                            "• Importación de rutas con confirmación, validación del CSV y límites de 50 MB y 300 rutas; enlaces externos solo HTTPS de GitHub; credenciales de firma fuera del repositorio; R8 activado en release.\n" +
+                            "• Rendimiento: análisis con arrays primitivos y vibración/curvas O(n), pantallas construidas al mostrarse, parser BLE sin boxing, caché de etiquetas en las gráficas, límites del mapa precalculados y rutas compartidas sin duplicar en caché.\n" +
+                            "• Correcciones: fuente y confianza de las curvas detectadas (YAW+GPS/GPS), rechazo de CSV con duraciones anómalas y limpieza de la caché al compartir.\n\n" +
+                            "V-1.8\n" +
                             "• PITCH y roll del teléfono calculados con la gravedad (sensor de gravedad del sistema o acelerómetro, filtrada) y los ejes remapeados según la postura: desaparecen el sesgo de ~10° y las oscilaciones de los vectores de rotación de algunos móviles. El rumbo de la brújula sigue usando el vector de rotación completo.\n\n" +
                             "V-1.7\n" +
                             "• Barra de PITCH fluida: el marcador se anima entre lecturas, la pantalla de Inicio se refresca a ~15 Hz y los sensores del teléfono se leen a 50 Hz.\n\n" +
@@ -1387,8 +1419,15 @@ class MainActivity : Activity() {
     }
 
     private fun openExternalUrl(url: String) {
+        // Solo se abren enlaces HTTPS del repositorio oficial (evita esquemas file://, intent://, etc.).
+        val uri = try { Uri.parse(url) } catch (_: Exception) { null }
+        val host = uri?.host?.lowercase(Locale.US)
+        if (uri == null || uri.scheme?.lowercase(Locale.US) != "https" || (host != "github.com" && host != "www.github.com")) {
+            toast("Enlace no permitido.")
+            return
+        }
         try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
         } catch (_: Exception) {
             toast("No se pudo abrir el enlace.")
         }
@@ -2382,6 +2421,7 @@ class MainActivity : Activity() {
     private fun showScreen(screen: Int, animate: Boolean = true) {
         val previousScreen = currentScreen
         currentScreen = screen
+        ensureScreen(screen)
         if (screen == SCREEN_VIEW && previousScreen != SCREEN_VIEW) {
             // Entrar en Ver empieza con las gráficas limpias y siguiendo el reloj.
             liveChartsPaused = false
@@ -2399,10 +2439,10 @@ class MainActivity : Activity() {
         }
         if (::homeScroll.isInitialized) {
             homeScroll.visibility = if (screen == SCREEN_HOME) View.VISIBLE else View.GONE
-            viewScroll.visibility = if (screen == SCREEN_VIEW) View.VISIBLE else View.GONE
-            settingsScroll.visibility = if (screen == SCREEN_SETTINGS) View.VISIBLE else View.GONE
-            routesScroll.visibility = if (screen == SCREEN_ROUTES) View.VISIBLE else View.GONE
-            analysisScroll.visibility = if (screen == SCREEN_ANALYSIS) View.VISIBLE else View.GONE
+            if (::viewScroll.isInitialized) viewScroll.visibility = if (screen == SCREEN_VIEW) View.VISIBLE else View.GONE
+            if (::settingsScroll.isInitialized) settingsScroll.visibility = if (screen == SCREEN_SETTINGS) View.VISIBLE else View.GONE
+            if (::routesScroll.isInitialized) routesScroll.visibility = if (screen == SCREEN_ROUTES) View.VISIBLE else View.GONE
+            if (::analysisScroll.isInitialized) analysisScroll.visibility = if (screen == SCREEN_ANALYSIS) View.VISIBLE else View.GONE
             val target = when (screen) {
                 SCREEN_VIEW -> viewScroll
                 SCREEN_SETTINGS -> settingsScroll
@@ -3556,19 +3596,19 @@ class MainActivity : Activity() {
 
     private fun shareRides(files: List<File>) {
         if (files.isEmpty()) return
+        if (isRecording && files.any { it.name == currentRecordingFileName() }) {
+            toast("Detén la grabación antes de compartir la ruta.")
+            return
+        }
         if (files.size == 1) {
             shareRide(files.first())
             return
         }
         try {
-            val sharedDirectory = File(cacheDir, "shared").apply { mkdirs() }
+            // El FileProvider ya expone files/rides: se comparte el CSV original sin copiarlo a caché.
             val uris = ArrayList<Uri>()
             files.forEach { file ->
-                val sharedFile = File(sharedDirectory, file.name)
-                if (!sharedFile.exists() || sharedFile.length() != file.length()) {
-                    file.copyTo(sharedFile, overwrite = true)
-                }
-                uris.add(FileProvider.getUriForFile(this, "$packageName.fileprovider", sharedFile))
+                uris.add(FileProvider.getUriForFile(this, "$packageName.fileprovider", file))
             }
             val clip = android.content.ClipData.newRawUri("Rutas RiderSense-Luky", uris.first())
             uris.drop(1).forEach { clip.addItem(android.content.ClipData.Item(it)) }
@@ -3594,6 +3634,8 @@ class MainActivity : Activity() {
         }
         try {
             val exportDirectory = File(cacheDir, "export").apply { mkdirs() }
+            // Se limpian los ZIP anteriores para que la caché no crezca con cada exportación.
+            exportDirectory.listFiles { f -> f.isFile && f.name.endsWith(".zip", ignoreCase = true) }?.forEach { it.delete() }
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val archive = File(exportDirectory, "RiderSense_rutas_$stamp.zip")
             ZipOutputStream(FileOutputStream(archive)).use { zos ->
@@ -3787,7 +3829,7 @@ class MainActivity : Activity() {
                 }
                 val intent = Intent(this, RideRecorderService::class.java).setAction(RideRecorderService.ACTION_START)
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
-                // La UI cambia a "Grabando" cuando el servicio confirma con ACTION_RECORDING_CHANGED.
+                // La UI cambia a "Grabando" cuando el servicio confirma con RecorderBridge.listener.
             }
             ACTION_STOP -> startService(Intent(this, RideRecorderService::class.java).setAction(RideRecorderService.ACTION_STOP))
         }
@@ -3980,13 +4022,24 @@ class MainActivity : Activity() {
     // Telemetría
     // ---------------------------------------------------------------------------------------------
 
+    /** Hex legible de los primeros 24 bytes de una notificación BLE, sin listas intermedias. */
+    private fun notificationHex(bytes: ByteArray): String {
+        val count = minOf(bytes.size, 24)
+        val sb = StringBuilder(count * 3 + 2)
+        for (i in 0 until count) {
+            if (i > 0) sb.append(' ')
+            val value = bytes[i].toInt() and 0xFF
+            sb.append(HEX_LOWER[value ushr 4]).append(HEX_LOWER[value and 0x0F])
+        }
+        if (bytes.size > 24) sb.append(" …")
+        return sb.toString()
+    }
+
     private fun consumeSensorBytes(bytes: ByteArray) {
         rxNotificationCount++
         rxByteCount += bytes.size
         // Solo se muestran los primeros bytes de la última notificación para no saturar la tarjeta.
-        lastNotificationHex = bytes.take(24).joinToString(" ") {
-            (it.toInt() and 0xFF).toString(16).padStart(2, '0').uppercase()
-        } + if (bytes.size > 24) " …" else ""
+        lastNotificationHex = notificationHex(bytes)
         val samples = parser.feed(bytes)
         decodedFrameCount += samples.size
         val elapsedNow = SystemClock.elapsedRealtime()
@@ -4095,8 +4148,8 @@ class MainActivity : Activity() {
         lastImuSampleElapsed = elapsed
         updateLiveImuDerived(elapsed)
         updateCurveDetector(elapsed)
-        if (!recordingActive) return
-        broadcastImuSample(elapsed)
+        if (!recordingActive && !RecorderBridge.isActive) return
+        enqueueImuSample(elapsed)
     }
 
     /**
@@ -4109,25 +4162,33 @@ class MainActivity : Activity() {
         liveAccelG = ImuDerived.accelMagnitudeG(ax, ay, az)
     }
 
-    /** Envía la muestra IMU actual al servicio de grabación (sensor BLE o sensores del teléfono). */
-    private fun broadcastImuSample(sampleElapsedMs: Long) {
-        sendBroadcast(
-            Intent(RideRecorderService.ACTION_SENSOR_DATA).setPackage(packageName)
-                .putExtra("ax", ax).putExtra("ay", ay).putExtra("az", az)
-                .putExtra("gx", gx).putExtra("gy", gy).putExtra("gz", gz)
-                .putExtra("roll", roll).putExtra("pitch", pitch).putExtra("yaw", yaw)
-                .putExtra("mx", mx).putExtra("my", my).putExtra("mz", mz)
-                .putExtra("q0", q0).putExtra("q1", q1).putExtra("q2", q2).putExtra("q3", q3)
-                .putExtra("temperature", temperature).putExtra("battery", batteryV)
-                .putExtra("firmware", firmwareVersion).putExtra("d0", ports[0]).putExtra("d1", ports[1])
-                .putExtra("d2", ports[2]).putExtra("d3", ports[3])
-                .putExtra("pressure", pressurePa).putExtra("baroHeight", barometricHeightM)
-                .putExtra("yawDelta", fusedYawDelta).putExtra("gzFused", gz)
-                .putExtra("gpsBearing", if (gpsFixFresh()) gpsBearing else Float.NaN)
-                .putExtra(RideRecorderService.EXTRA_SAMPLE_ELAPSED, sampleElapsedMs)
-                .putExtra("curveId", if (curveSnapshot.active) curveSnapshot.id else 0)
-                .putExtra("curveDirection", curveSnapshot.direction).putExtra("curveAngle", curveSnapshot.angleDeg)
-                .putExtra("chipTime", chipTime).putExtra("raw", latestRawPacket)
+    /**
+     * Entrega la muestra IMU actual al hilo escritor del servicio (sensor BLE o teléfono).
+     * Se encola en O(1): el formateo y la escritura en disco ocurren fuera del hilo principal.
+     */
+    private fun enqueueImuSample(sampleElapsedMs: Long) {
+        val snapshot = curveSnapshot
+        RecorderBridge.offerImu(
+            ImuRecord(
+                wallTimeMs = System.currentTimeMillis(),
+                elapsedMs = sampleElapsedMs,
+                chipTime = chipTime,
+                ax = ax, ay = ay, az = az,
+                gx = gx, gy = gy, gz = gz,
+                roll = roll, pitch = pitch, yaw = yaw,
+                mx = mx, my = my, mz = mz,
+                q0 = q0, q1 = q1, q2 = q2, q3 = q3,
+                temperature = temperature, battery = batteryV, firmware = firmwareVersion,
+                d0 = ports[0], d1 = ports[1], d2 = ports[2], d3 = ports[3],
+                pressure = pressurePa, baroHeight = barometricHeightM,
+                raw = latestRawPacket,
+                yawDelta = fusedYawDelta,
+                gzFused = gz,
+                gpsBearing = if (gpsFixFresh()) gpsBearing else Float.NaN,
+                curveId = if (snapshot.active) snapshot.id else 0,
+                curveDirection = snapshot.direction,
+                curveAngle = snapshot.angleDeg
+            )
         )
     }
 
@@ -4580,9 +4641,6 @@ class MainActivity : Activity() {
 
     private fun registerAppReceiver() {
         val filter = IntentFilter().apply {
-            addAction(RideRecorderService.ACTION_LOCATION_UPDATE)
-            addAction(RideRecorderService.ACTION_RECORDING_CHANGED)
-            addAction(RideRecorderService.ACTION_RECORDING_ERROR)
             addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(appReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -4590,13 +4648,13 @@ class MainActivity : Activity() {
     }
 
     private fun shareRide(file: File) {
+        if (isRecording && file.name == currentRecordingFileName()) {
+            toast("Detén la grabación antes de compartir la ruta.")
+            return
+        }
         try {
-            val sharedDirectory = File(cacheDir, "shared").apply { mkdirs() }
-            val sharedFile = File(sharedDirectory, file.name)
-            if (!sharedFile.exists() || sharedFile.length() != file.length()) {
-                file.copyTo(sharedFile, overwrite = true)
-            }
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", sharedFile)
+            // El FileProvider ya expone files/rides: se comparte el CSV original sin copiarlo a caché.
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/csv"
                 putExtra(Intent.EXTRA_STREAM, uri)
@@ -4621,23 +4679,31 @@ class MainActivity : Activity() {
     }
 
     private fun importRoute(uri: Uri) {
-        try {
-            val directory = File(filesDir, "rides").apply { mkdirs() }
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            var destination = File(directory, "Ruta_importada_$stamp.csv")
-            var index = 2
-            while (destination.exists()) {
-                destination = File(directory, "Ruta_importada_${stamp}_$index.csv")
-                index++
-            }
-            contentResolver.openInputStream(uri)?.use { input ->
-                destination.outputStream().use { output -> input.copyTo(output) }
-            } ?: throw IllegalArgumentException("No se pudo abrir el archivo")
-            refreshRides()
-            toast("Ruta importada: ${formatRideName(destination)}")
-        } catch (error: Exception) {
-            toast("No se pudo importar la ruta: ${error.localizedMessage ?: "archivo no válido"}")
+        val directory = File(filesDir, "rides").apply { mkdirs() }
+        if (RouteImport.routeLimitReached(directory)) {
+            toast("Has alcanzado el máximo de rutas guardadas (${RouteImport.MAX_ROUTE_FILES}).")
+            return
         }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        var destination = File(directory, "Ruta_importada_$stamp.csv")
+        var index = 2
+        while (destination.exists()) {
+            destination = File(directory, "Ruta_importada_${stamp}_$index.csv")
+            index++
+        }
+        val appContext = applicationContext
+        Thread({
+            val error = RouteImport.copyRouteCsv(appContext, uri, destination)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (error != null) {
+                    toast("No se pudo importar la ruta: $error")
+                } else {
+                    refreshRides()
+                    toast("Ruta importada: ${formatRideName(destination)}")
+                }
+            }
+        }, "RouteImport").start()
     }
 
     private fun exportRide(file: File) {
@@ -5837,6 +5903,8 @@ class MainActivity : Activity() {
             }
 
             val outDir = File(cacheDir, "shared").apply { mkdirs() }
+            // Solo se conserva la última gráfica compartida para no acumular PNG en la caché.
+            outDir.listFiles { f -> f.isFile && f.name.endsWith(".png", ignoreCase = true) }?.forEach { it.delete() }
             val outFile = File(outDir, "grafica_${file?.nameWithoutExtension ?: "ruta"}.png")
             FileOutputStream(outFile).use { out ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
@@ -6934,7 +7002,7 @@ class MainActivity : Activity() {
         val raw = file.nameWithoutExtension
             .removePrefix("RiderSense_")
             .let { name ->
-                val prefix = Regex("^Rider_(.+)_([0-9]{8}_[0-9]{6})$").matchEntire(name)
+                val prefix = rideNameRegex.matchEntire(name)
                 prefix?.groupValues?.get(2) ?: name
             }
         return try {
@@ -7161,7 +7229,7 @@ class MainActivity : Activity() {
     /** Nombra rutas nuevas y antiguas con rider + fecha. */
     private fun formatRideName(file: File): String {
         val raw = file.nameWithoutExtension
-        val newName = Regex("^Rider_(.+)_([0-9]{8}_[0-9]{6})$").matchEntire(raw)
+        val newName = rideNameRegex.matchEntire(raw)
         val oldName = raw.removePrefix("RiderSense_")
         val rider = newName?.groupValues?.get(1)?.replace('_', ' ')?.trim()
         val stamp = newName?.groupValues?.get(2) ?: oldName

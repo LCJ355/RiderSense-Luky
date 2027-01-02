@@ -110,14 +110,16 @@ class CompassDialView @JvmOverloads constructor(
             return
         }
         val start = displayedHeading
-        animator = ValueAnimator.ofFloat(start, start + delta).apply {
+        // Se reutiliza el mismo ValueAnimator para no crear un animador nuevo en cada lectura.
+        val anim = animator ?: ValueAnimator().apply {
             duration = ANIMATION_MS
             addUpdateListener {
                 displayedHeading = it.animatedValue as Float
                 invalidate()
             }
-            start()
-        }
+        }.also { animator = it }
+        anim.setFloatValues(start, start + delta)
+        anim.start()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {

@@ -83,14 +83,16 @@ class PitchBarView @JvmOverloads constructor(
             invalidate()
             return
         }
-        animator = ValueAnimator.ofFloat(start, clamped).apply {
+        // Se reutiliza el mismo ValueAnimator para no crear un animador nuevo en cada lectura.
+        val anim = animator ?: ValueAnimator().apply {
             duration = ANIMATION_MS
             addUpdateListener {
                 displayedPitch = it.animatedValue as Float
                 invalidate()
             }
-            start()
-        }
+        }.also { animator = it }
+        anim.setFloatValues(start, clamped)
+        anim.start()
     }
 
     /** Fija los máximos alcanzados de pitch (mínimo y máximo) para dibujar pequeñas marcas. */

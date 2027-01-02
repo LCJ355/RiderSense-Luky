@@ -14,7 +14,8 @@ captures/
 .externalNativeBuild/
 .cxx/
 
-# Signing secrets (the release keystore stays local)
+# Signing secrets (the release keystore and its credentials stay local)
 keystore/
+keystore.properties
 *.jks
 *.keystore

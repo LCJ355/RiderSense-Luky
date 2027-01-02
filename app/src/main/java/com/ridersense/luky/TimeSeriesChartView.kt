@@ -152,6 +152,15 @@ class TimeSeriesChartView @JvmOverloads constructor(
     private var lastTapX = 0f
     private var lastTapY = 0f
     private var markers: List<Marker> = emptyList()
+    // Cachés de etiquetas y listas reutilizables para no asignar memoria en cada onDraw.
+    private val yLabelValue = FloatArray(3) { Float.NaN }
+    private val yLabelDecimals = IntArray(3) { -1 }
+    private val yLabelText = arrayOfNulls<String>(3)
+    private val xLabelKey = LongArray(5) { Long.MIN_VALUE }
+    private val xLabelDistance = BooleanArray(5)
+    private val xLabelText = arrayOfNulls<String>(5)
+    private val selectedMarkers = ArrayList<Marker>()
+    private val otherMarkers = ArrayList<Marker>()
     private var overviewTimesMs: LongArray = LongArray(0)
     private var overviewValues: FloatArray = FloatArray(0)
     private var overviewLow = 0f
@@ -985,7 +994,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
 
         // Etiquetas del eje Y (máximo, medio y mínimo).
         val textSize = axisTextPaint.textSize
-        canvas.drawText(formatValue(maxV), 0f, top + textSize, axisTextPaint)
+        canvas.drawText(cachedYLabel(0, maxV), 0f, top + textSize, axisTextPaint)
         if (archiveMode && archiveWindowMs < archiveSpanMs) {
             val zoom = archiveSpanMs.toFloat() / archiveWindowMs.toFloat()
             val label = String.format(Locale.US, "ZOOM %.1fx", zoom)
@@ -1008,8 +1017,8 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 canvas.drawText(label, right, top + textSize, liveBadgePaint)
             }
         }
-        canvas.drawText(formatValue((minV + maxV) / 2f), 0f, (top + bottom) / 2f + textSize / 3f, axisTextPaint)
-        canvas.drawText(formatValue(minV), 0f, bottom, axisTextPaint)
+        canvas.drawText(cachedYLabel(1, (minV + maxV) / 2f), 0f, (top + bottom) / 2f + textSize / 3f, axisTextPaint)
+        canvas.drawText(cachedYLabel(2, minV), 0f, bottom, axisTextPaint)
 
         // Eje derecho para la serie secundaria (doble eje).
         if (dualAxis && series.size > 1) {
@@ -1038,8 +1047,7 @@ class TimeSeriesChartView @JvmOverloads constructor(
                     4 -> Paint.Align.RIGHT
                     else -> Paint.Align.CENTER
                 }
-                val label = if (distanceAxis) formatDistanceAxis(timeMs) else formatAxisTime(timeMs)
-                canvas.drawText(label, x, labelY, xAxisTextPaint)
+                canvas.drawText(cachedXLabel(i, timeMs), x, labelY, xAxisTextPaint)
             }
             xAxisTextPaint.textAlign = Paint.Align.LEFT
         } else {
@@ -1063,8 +1071,8 @@ class TimeSeriesChartView @JvmOverloads constructor(
                 }
             }
             val endMs = start + windowMs
-            val selectedMarkers = ArrayList<Marker>()
-            val otherMarkers = ArrayList<Marker>()
+            selectedMarkers.clear()
+            otherMarkers.clear()
             for (marker in markers) {
                 if (marker.timeMs < start || marker.timeMs > endMs) continue
                 if (highlight != null && abs(marker.timeMs - highlight) <= HIGHLIGHT_TOLERANCE_MS) {
@@ -1540,7 +1548,29 @@ class TimeSeriesChartView @JvmOverloads constructor(
         }
     }
 
-    private fun formatValue(value: Float): String = String.format(Locale.US, "%.${decimals}f", value)
+    /** Etiqueta Y cacheada por ranura: solo formatea cuando cambia el valor o los decimales. */
+    private fun cachedYLabel(slot: Int, value: Float): String {
+        if (yLabelDecimals[slot] == decimals && yLabelValue[slot] == value) {
+            yLabelText[slot]?.let { return it }
+        }
+        val text = String.format(Locale.US, "%.${decimals}f", value)
+        yLabelValue[slot] = value
+        yLabelDecimals[slot] = decimals
+        yLabelText[slot] = text
+        return text
+    }
+
+    /** Etiqueta X de archivo cacheada por ranura: solo formatea cuando cambia el instante o el eje. */
+    private fun cachedXLabel(slot: Int, timeMs: Long): String {
+        if (xLabelKey[slot] == timeMs && xLabelDistance[slot] == distanceAxis) {
+            xLabelText[slot]?.let { return it }
+        }
+        val text = if (distanceAxis) formatDistanceAxis(timeMs) else formatAxisTime(timeMs)
+        xLabelKey[slot] = timeMs
+        xLabelDistance[slot] = distanceAxis
+        xLabelText[slot] = text
+        return text
+    }
 
     private fun formatAxisTime(ms: Long): String {
         val totalSeconds = ms.coerceAtLeast(0L) / 1000L

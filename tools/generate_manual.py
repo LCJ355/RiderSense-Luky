@@ -165,7 +165,7 @@ class ManualDoc(BaseDocTemplate):
             rightMargin=MARGIN_X,
             topMargin=MARGIN_TOP,
             bottomMargin=MARGIN_BOTTOM,
-            title="RiderSense-Luky - Manual de instalación, uso y configuración (V-1.8)",
+            title="RiderSense-Luky - Manual de instalación, uso y configuración (V-1.9)",
             author="RiderSense-Luky",
             subject="Manual de usuario",
             **kwargs,
@@ -191,7 +191,7 @@ class ManualDoc(BaseDocTemplate):
         canv.setFont("Helvetica-Bold", 9)
         canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 1.85 * cm, "MANUAL DE USUARIO")
         canv.setFont("Helvetica", 9)
-        canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 2.35 * cm, "V-1.8")
+        canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 2.35 * cm, "V-1.9")
         canv.restoreState()
 
     def draw_body(self, canv, doc):
@@ -207,7 +207,7 @@ class ManualDoc(BaseDocTemplate):
         canv.setFillColor(MUTED)
         canv.drawRightString(
             PAGE_W - doc.rightMargin, PAGE_H - 1.08 * cm,
-            "Manual de instalaci\u00f3n, uso y configuraci\u00f3n \u00b7 V-1.8",
+            "Manual de instalaci\u00f3n, uso y configuraci\u00f3n \u00b7 V-1.9",
         )
         canv.setFont("Helvetica", 7.5)
         canv.drawString(doc.leftMargin, 0.78 * cm, "github.com/LCJ355/RiderSense-Luky")
@@ -239,7 +239,7 @@ def build_story():
     ))
     story.append(Spacer(1, 0.9 * cm))
     cover_info = Table(
-        [[P("<b>Versi\u00f3n de la aplicaci\u00f3n</b><br/>RiderSense-Luky 1.8 (V-1.8)", "CoverInfo"),
+        [[P("<b>Versi\u00f3n de la aplicaci\u00f3n</b><br/>RiderSense-Luky 1.9 (V-1.9)", "CoverInfo"),
           P("<b>Requisitos</b><br/>Android 11 o superior, GPS y Bluetooth LE (opcional WT901)", "CoverInfo")],
          [P("<b>Repositorio</b><br/>github.com/LCJ355/RiderSense-Luky", "CoverInfo"),
           P("<b>Descargas y actualizaciones</b><br/>github.com/LCJ355/RiderSense-Luky/releases", "CoverInfo")]],
@@ -292,8 +292,16 @@ def build_story():
         "proceden siempre del <b>GPS del tel\u00e9fono</b>. El cambio de fuente es expl\u00edcito: la app "
         "nunca salta de una a otra por su cuenta.",
     ))
-    story.append(P("1.2 Novedades de la versión 1.8", "H2"))
+    story.append(P("1.2 Novedades de la versión 1.9", "H2"))
     story.extend(bullets([
+        "<b>Grabación</b>: las muestras IMU se formatean y escriben en un hilo dedicado, sin Broadcast de "
+        "alta frecuencia (menos consumo y más fluidez).",
+        "<b>Importar ruta</b>: pide confirmación, valida que el CSV sea de RiderSense y limita el tamaño a "
+        "50 MB y el número de rutas a 300.",
+        "<b>Rendimiento</b>: análisis con arrays primitivos, vibración y curvas más rápidos, pantallas "
+        "construidas al mostrarse y parser BLE más ligero.",
+        "<b>Seguridad</b>: enlaces externos solo HTTPS de GitHub, credenciales de firma fuera del repositorio "
+        "y R8 activado en las versiones de publicación.",
         "<b>PITCH y roll del teléfono</b> calculados con la gravedad (sensor de gravedad del sistema o "
         "acelerómetro, filtrada) y los ejes remapeados según la postura: se eliminan el sesgo de ~10° y las "
         "oscilaciones de los vectores de rotación de algunos móviles; el rumbo sigue usando el vector de "
@@ -343,7 +351,7 @@ def build_story():
     story.append(P("2.2 Descargar la aplicaci\u00f3n", "H2"))
     story.append(P(
         "El APK oficial se publica en GitHub: <b>github.com/LCJ355/RiderSense-Luky/releases</b>. "
-        "Descarga el archivo <b>RiderSense-Luky-V-1.8.apk</b> de la \u00faltima release. "
+        "Descarga el archivo <b>RiderSense-Luky-V-1.9.apk</b> de la \u00faltima release. "
         "Tambi\u00e9n puedes actualizar desde la propia app en <b>INFORMACI\u00d3N > Buscar actualizaci\u00f3n</b>, "
         "que compara la versi\u00f3n instalada con la publicada y ofrece el enlace de descarga del APK.",
     ))
@@ -591,7 +599,8 @@ def build_story():
             ["Borrar", "Elimina las rutas seleccionadas, con confirmaci\u00f3n."],
             ["Compartir", "Env\u00eda los CSV seleccionados a otras apps."],
             ["Exportar", "Genera un ZIP con los CSV seleccionados y lo comparte."],
-            ["Importar ruta (CSV)", "Importa rutas desde un archivo CSV o ZIP."],
+            ["Importar ruta (CSV)", "Importa rutas desde un CSV de RiderSense. Pide confirmación, valida el "
+                                   "formato y limita el tamaño (50 MB) y el número de rutas (300)."],
             ["Comparar rutas", "Abre la comparativa de notas de dos o m\u00e1s rutas."],
             ["Borrar todas las rutas", "Elimina todas las rutas guardadas, con confirmaci\u00f3n."],
         ],
@@ -849,7 +858,7 @@ def build_story():
     ))
     story.append(Spacer(1, 0.4 * cm))
     story.append(P(
-        "RiderSense-Luky V-1.8 · Manual generado para acompañar a la release V-1.8. "
+        "RiderSense-Luky V-1.9 · Manual generado para acompañar a la release V-1.9. "
         "Conduce con precauci\u00f3n y no manipules el m\u00f3vil mientras est\u00e1s en marcha.",
         "Caption",
     ))

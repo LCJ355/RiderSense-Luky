@@ -193,6 +193,9 @@ class CurveDetector {
         val endedAt = if (endMs >= startedAt) endMs else startedAt
         val duration = endedAt - startedAt
         val angle = currentAngleDeg()
+        // Se capturan antes de reset(), que pone a cero los acumuladores de la curva cerrada.
+        val gpsAngle = abs(accumulatedGpsDeg)
+        val yawAngle = if (startYaw.isFinite() && lastYaw.isFinite()) abs(yawDelta(startYaw, lastYaw)) else abs(accumulatedYawDeg)
         val snapshotLeans = leans.toList()
         reset()
 
@@ -203,14 +206,17 @@ class CurveDetector {
         val median = sorted[(sorted.size * 0.5f).toInt().coerceIn(0, sorted.size - 1)]
         val p90 = sorted[(sorted.size * 0.9f).toInt().coerceIn(0, sorted.size - 1)]
         val peak = sorted.last()
+        val gpsAvailable = gpsAngle >= MIN_ANGLE_DEG
+        val yawAvailable = yawAngle > 0f
+        val agree = gpsAvailable && yawAvailable && abs(yawAngle - gpsAngle) <= 25f
         val confidence = when {
-            abs(accumulatedGpsDeg) >= MIN_ANGLE_DEG && abs(angle - abs(accumulatedGpsDeg)) <= 25f -> 0.95f
-            abs(accumulatedGpsDeg) >= MIN_ANGLE_DEG && angle > 0f -> 0.7f
+            agree -> 0.95f
+            gpsAvailable -> 0.7f
             else -> 0.6f
         }
         val source = when {
-            abs(accumulatedGpsDeg) >= MIN_ANGLE_DEG && angle > 0f && abs(angle - abs(accumulatedGpsDeg)) <= 25f -> "YAW+GPS"
-            abs(accumulatedGpsDeg) >= MIN_ANGLE_DEG && angle <= 0f -> "GPS"
+            agree -> "YAW+GPS"
+            gpsAvailable && !yawAvailable -> "GPS"
             else -> "YAW"
         }
         return Curve(

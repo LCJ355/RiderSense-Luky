@@ -117,14 +117,16 @@ class LeanGaugeView @JvmOverloads constructor(
             invalidate()
             return
         }
-        animator = ValueAnimator.ofFloat(displayed, target).apply {
+        // Se reutiliza el mismo ValueAnimator para no crear un animador nuevo en cada lectura.
+        val anim = animator ?: ValueAnimator().apply {
             duration = ANIMATION_MS
             addUpdateListener {
                 displayed = it.animatedValue as Float
                 invalidate()
             }
-            start()
-        }
+        }.also { animator = it }
+        anim.setFloatValues(displayed, target)
+        anim.start()
     }
 
     /** Fija el ángulo máximo de inclinación (en valor absoluto) para dibujar las marcas rojas. */

@@ -6,9 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
@@ -16,44 +14,35 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import java.io.BufferedWriter
 import java.io.File
-import java.io.FileWriter
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Servicio en primer plano que graba la telemetría de la ruta en CSV.
+ * Las muestras llegan por [RecorderBridge] (mismo proceso, sin Broadcast a 100 Hz) y se formatean
+ * y escriben en un hilo dedicado para no bloquear el hilo principal de la app.
+ */
 class RideRecorderService : Service(), LocationListener {
     private lateinit var locationManager: LocationManager
-    private var writer: BufferedWriter? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var writer: RecorderWriter? = null
     private var rideFile: File? = null
     private var startedAt = 0L
     private var startedElapsed = 0L
-    private var lastFlushElapsed = 0L
-    private var lastImuElapsed = -1L
-    private var consecutiveWriteFailures = 0
-
-    private val sensorReceiver = object : android.content.BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != ACTION_SENSOR_DATA || writer == null) return
-            var elapsed = intent.getLongExtra(EXTRA_SAMPLE_ELAPSED, 0L)
-            if (elapsed <= 0L) elapsed = SystemClock.elapsedRealtime()
-            // Garantiza que las filas IMU de la sesión tengan una base de tiempo estrictamente creciente.
-            if (lastImuElapsed >= 0L && elapsed <= lastImuElapsed) elapsed = lastImuElapsed + 1L
-            lastImuElapsed = elapsed
-            writeRow(imuRow(intent, System.currentTimeMillis(), elapsed))
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
-        val filter = IntentFilter(ACTION_SENSOR_DATA)
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(sensorReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        else registerReceiver(sensorReceiver, filter)
         createNotificationChannel()
     }
 
@@ -95,30 +84,36 @@ class RideRecorderService : Service(), LocationListener {
         val rider = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_RIDER_NAME, "Rider")
             ?.trim()?.takeIf { it.isNotEmpty() }?.replace(Regex("[^A-Za-z0-9À-ÿ _.-]", RegexOption.IGNORE_CASE), "")
             ?.take(40)?.takeIf { it.isNotBlank() } ?: "Rider"
-        rideFile = File(directory, "Rider_${rider.replace(' ', '_')}_$stamp.csv")
+        val file = File(directory, "Rider_${rider.replace(' ', '_')}_$stamp.csv")
+        var buffered: BufferedWriter? = null
         try {
-            writer = BufferedWriter(FileWriter(rideFile!!, false), 16 * 1024)
-            writer?.write(CSV_HEADER)
-            writer?.newLine()
-            writer?.flush()
+            buffered = BufferedWriter(OutputStreamWriter(FileOutputStream(file, false), Charsets.UTF_8), 16 * 1024)
+            buffered.write(CSV_HEADER)
+            buffered.newLine()
+            buffered.flush()
+            val newWriter = RecorderWriter(buffered) { message ->
+                // El fallo llega desde el hilo escritor: se atiende en el hilo principal.
+                mainHandler.post { handleWriterFailure(message) }
+            }
+            writer = newWriter
+            rideFile = file
+            newWriter.start()
         } catch (error: Exception) {
             Log.e(TAG, "No se pudo crear el archivo CSV de la ruta", error)
-            try { writer?.close() } catch (_: Exception) { }
+            try { buffered?.close() } catch (_: Exception) { }
             writer = null
             rideFile = null
             clearStaleState()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
-            sendRecordingError("No se pudo crear el archivo de la ruta. Revisa el almacenamiento del móvil.")
+            notifyError("No se pudo crear el archivo de la ruta. Revisa el almacenamiento del móvil.")
             return
         }
-        lastFlushElapsed = SystemClock.elapsedRealtime()
-        lastImuElapsed = -1L
-        consecutiveWriteFailures = 0
+        RecorderBridge.activate()
         isRunning = true
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
             .putBoolean(KEY_RECORDING, true)
-            .putString(KEY_CURRENT_FILE, rideFile?.name)
+            .putString(KEY_CURRENT_FILE, file.name)
             .putLong(KEY_STARTED_ELAPSED, SystemClock.elapsedRealtime())
             .apply()
 
@@ -127,7 +122,7 @@ class RideRecorderService : Service(), LocationListener {
         } catch (_: Exception) {
             // La sesión puede conservar IMU aunque el proveedor GPS esté temporalmente indisponible.
         }
-        sendBroadcast(Intent(ACTION_RECORDING_CHANGED).setPackage(packageName).putExtra("recording", true))
+        RecorderBridge.listener?.onRecordingChanged(true, null)
     }
 
     override fun onLocationChanged(location: Location) {
@@ -136,107 +131,43 @@ class RideRecorderService : Service(), LocationListener {
         val accuracy = if (location.hasAccuracy()) location.accuracy else Float.NaN
         if (!GpsQuality.isValidFix(location.latitude, location.longitude, accuracy, ageMs)) return
         val speedKmh = GpsQuality.speedKmh(location.hasSpeed(), location.speed)
-        val now = System.currentTimeMillis()
-        writeRow(gpsRow(location, speedKmh, now, SystemClock.elapsedRealtime()))
-        sendBroadcast(
-            Intent(ACTION_LOCATION_UPDATE).setPackage(packageName)
-                .putExtra("lat", location.latitude).putExtra("lon", location.longitude)
-                .putExtra("speed", speedKmh)
-                .putExtra("accuracy", accuracy)
+        val hasAltitude = location.hasAltitude()
+        RecorderBridge.offerGps(
+            RecordItem.Gps(
+                wallTimeMs = System.currentTimeMillis(),
+                elapsedMs = SystemClock.elapsedRealtime(),
+                lat = location.latitude,
+                lon = location.longitude,
+                accuracy = accuracy,
+                speedKmh = speedKmh,
+                altitude = if (hasAltitude) location.altitude else 0.0,
+                hasAltitude = hasAltitude
+            )
         )
+        RecorderBridge.listener?.onLocationUpdate(location.latitude, location.longitude, speedKmh, accuracy)
     }
 
-    private fun imuRow(intent: Intent, now: Long, elapsed: Long): List<String> {
-        val head = listOf(now.toString(), elapsed.toString(), "IMU", intent.getStringExtra("chipTime") ?: "")
-        // latitude, longitude, accuracy_m, speed_kmh y altitude_m no aplican a las filas IMU.
-        val base = head + List(BASE_COLUMN_COUNT - head.size) { "" }
-        return base + sensorColumns(intent)
+    /** Fallo persistente de escritura notificado por el hilo escritor; se atiende en el principal. */
+    private fun handleWriterFailure(message: String) {
+        if (writer == null) return
+        stopRecording()
+        notifyError(message)
     }
 
-    private fun gpsRow(location: Location, speedKmh: Float, now: Long, elapsed: Long): List<String> {
-        val head = listOf(
-            now.toString(), elapsed.toString(), "GPS", "",
-            String.format(Locale.US, "%.7f", location.latitude),
-            String.format(Locale.US, "%.7f", location.longitude),
-            String.format(Locale.US, "%.2f", location.accuracy),
-            if (speedKmh >= 0f) String.format(Locale.US, "%.3f", speedKmh) else "",
-            if (location.hasAltitude()) String.format(Locale.US, "%.2f", location.altitude) else ""
-        )
-        return head + List(COLUMN_COUNT - head.size) { "" }
+    private fun notifyError(message: String) {
+        RecorderBridge.listener?.onRecordingError(message)
     }
-
-    private fun sensorColumns(intent: Intent): List<String> {
-        fun floatValue(key: String): String {
-            val value = intent.getFloatExtra(key, Float.NaN)
-            return if (value.isNaN()) "" else String.format(Locale.US, "%.4f", value)
-        }
-        fun intValue(key: String): String {
-            val value = intent.getIntExtra(key, -1)
-            return if (value < 0) "" else value.toString()
-        }
-        val pressure = intent.getLongExtra("pressure", -1L)
-        return listOf(
-            floatValue("ax"), floatValue("ay"), floatValue("az"),
-            floatValue("gx"), floatValue("gy"), floatValue("gz"),
-            floatValue("roll"), floatValue("pitch"), floatValue("yaw"),
-            floatValue("mx"), floatValue("my"), floatValue("mz"),
-            floatValue("q0"), floatValue("q1"), floatValue("q2"), floatValue("q3"),
-            floatValue("temperature"), floatValue("battery"), intValue("firmware"),
-            intValue("d0"), intValue("d1"), intValue("d2"), intValue("d3"),
-            if (pressure < 0) "" else pressure.toString(), floatValue("baroHeight"),
-            intent.getStringExtra("raw") ?: "",
-            floatValue("yawDelta"), floatValue("gzFused"), floatValue("gpsBearing"),
-            intValue("curveId"), intent.getStringExtra("curveDirection") ?: "", floatValue("curveAngle")
-        )
-    }
-
-    private fun writeRow(columns: List<String>) {
-        val out = writer ?: return
-        try {
-            out.write(columns.joinToString(",") { csvEscape(it) })
-            out.newLine()
-            // Volcado periódico (1 s) en lugar de flush por cada muestra: menos I/O y batería.
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastFlushElapsed >= 1000L) {
-                out.flush()
-                lastFlushElapsed = now
-            }
-            if (consecutiveWriteFailures > 0) {
-                Log.i(TAG, "Escritura CSV recuperada tras $consecutiveWriteFailures fallos")
-                consecutiveWriteFailures = 0
-            }
-        } catch (error: Exception) {
-            consecutiveWriteFailures++
-            Log.e(TAG, "Fallo al escribir fila CSV ($consecutiveWriteFailures)", error)
-            // Un fallo puntual no detiene la ruta; si persiste, se avisa y se cierra la sesión.
-            if (consecutiveWriteFailures >= MAX_WRITE_FAILURES) {
-                Log.e(TAG, "Demasiados fallos consecutivos; se detiene la grabación", error)
-                sendRecordingError("Grabación detenida: no se pudo escribir en el almacenamiento.")
-                stopRecording()
-            }
-        }
-    }
-
-    private fun sendRecordingError(message: String) {
-        sendBroadcast(
-            Intent(ACTION_RECORDING_ERROR).setPackage(packageName).putExtra("message", message)
-        )
-    }
-
-    private fun csvEscape(value: String): String =
-        if (value.any { it == ',' || it == '"' || it == '\n' || it == '\r' }) {
-            "\"" + value.replace("\"", "\"\"") + "\""
-        } else value
 
     private fun stopRecording() {
         val fileName = rideFile?.name
-        if (writer != null) {
-            try { locationManager.removeUpdates(this) } catch (_: Exception) { }
-            try { writer?.flush() } catch (_: Exception) { }
-            try { writer?.close() } catch (_: Exception) { }
+        val active = writer
+        if (active != null) {
+            RecorderBridge.requestStop()
+            active.join(STOP_JOIN_TIMEOUT_MS)
             writer = null
-            lastImuElapsed = -1L
-            consecutiveWriteFailures = 0
+            val dropped = RecorderBridge.droppedItems
+            RecorderBridge.deactivate()
+            if (dropped > 0L) Log.w(TAG, "Se descartaron $dropped muestras por atasco del almacenamiento")
             val durationSeconds = ((SystemClock.elapsedRealtime() - startedElapsed).coerceAtLeast(0L) / 1000L).toInt()
             isRunning = false
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -245,16 +176,12 @@ class RideRecorderService : Service(), LocationListener {
                 .remove(KEY_STARTED_ELAPSED)
                 .putInt(KEY_LAST_DURATION, durationSeconds)
                 .apply()
-            sendBroadcast(
-                Intent(ACTION_RECORDING_CHANGED).setPackage(packageName)
-                    .putExtra("recording", false).putExtra("file", fileName ?: "")
-            )
+            RecorderBridge.listener?.onRecordingChanged(false, fileName ?: "")
         } else {
+            RecorderBridge.deactivate()
             // No había sesión activa (por ejemplo, tras morir el proceso): limpiamos la marca huérfana.
             clearStaleState()
-            sendBroadcast(
-                Intent(ACTION_RECORDING_CHANGED).setPackage(packageName).putExtra("recording", false)
-            )
+            RecorderBridge.listener?.onRecordingChanged(false, null)
         }
         rideFile = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -310,17 +237,16 @@ class RideRecorderService : Service(), LocationListener {
 
     override fun onDestroy() {
         try { locationManager.removeUpdates(this) } catch (_: Exception) { }
-        try { unregisterReceiver(sensorReceiver) } catch (_: Exception) { }
-        if (writer != null) {
-            try { writer?.flush() } catch (_: Exception) { }
-            try { writer?.close() } catch (_: Exception) { }
+        val active = writer
+        if (active != null) {
+            RecorderBridge.requestStop()
+            active.join(STOP_JOIN_TIMEOUT_MS)
             writer = null
-            lastImuElapsed = -1L
-            consecutiveWriteFailures = 0
+            RecorderBridge.deactivate()
             clearStaleState()
-            sendBroadcast(
-                Intent(ACTION_RECORDING_CHANGED).setPackage(packageName).putExtra("recording", false)
-            )
+            RecorderBridge.listener?.onRecordingChanged(false, null)
+        } else {
+            RecorderBridge.deactivate()
         }
         super.onDestroy()
     }
@@ -328,11 +254,6 @@ class RideRecorderService : Service(), LocationListener {
     companion object {
         const val ACTION_START = "com.ridersense.luky.action.START"
         const val ACTION_STOP = "com.ridersense.luky.action.STOP"
-        const val ACTION_SENSOR_DATA = "com.ridersense.luky.action.SENSOR_DATA"
-        const val ACTION_LOCATION_UPDATE = "com.ridersense.luky.action.LOCATION_UPDATE"
-        const val ACTION_RECORDING_CHANGED = "com.ridersense.luky.action.RECORDING_CHANGED"
-        const val ACTION_RECORDING_ERROR = "com.ridersense.luky.action.RECORDING_ERROR"
-        const val EXTRA_SAMPLE_ELAPSED = "sampleElapsed"
         const val PREFS = "ridersense_settings"
         const val KEY_RECORDING = "recording"
         const val KEY_CURRENT_FILE = "current_file"
@@ -340,16 +261,215 @@ class RideRecorderService : Service(), LocationListener {
         const val KEY_LAST_DURATION = "last_duration"
         const val KEY_STARTED_ELAPSED = "started_elapsed"
         private const val TAG = "RideRecorderService"
-        private const val MAX_WRITE_FAILURES = 5
         private const val CHANNEL_ID = "ridersense_recording"
         private const val NOTIFICATION_ID = 101
-        private const val BASE_COLUMN_COUNT = 9
+        private const val STOP_JOIN_TIMEOUT_MS = 1500L
         private const val CSV_HEADER = "timestamp_ms,elapsed_realtime_ms,type,chip_time,latitude,longitude,accuracy_m,speed_kmh,altitude_m,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,roll_deg,pitch_deg,yaw_deg,mx_raw,my_raw,mz_raw,q0,q1,q2,q3,temperature_c,battery_v,firmware_version,d0,d1,d2,d3,pressure_pa,barometric_height_m,raw_packet,yaw_delta_deg,gz_fused_dps,gps_bearing_deg,curve_id,curve_direction,curve_angle_deg"
-        private val COLUMN_COUNT = CSV_HEADER.split(",").size
 
         /** Indica si este proceso tiene una grabación activa; se reinicia a false si el proceso muere. */
         @Volatile
         var isRunning: Boolean = false
             private set
+    }
+}
+
+/**
+ * Hilo escritor del CSV: consume los elementos de [RecorderBridge], construye cada línea con
+ * StringBuilder (sin listas ni `String.format` por campo) y vuelca al disco cada segundo.
+ */
+private class RecorderWriter(
+    private val out: BufferedWriter,
+    private val onFatalError: (String) -> Unit
+) {
+    private val thread = Thread({ runLoop() }, "RideRecorderWriter").apply { isDaemon = true }
+    private var lastFlushElapsed = SystemClock.elapsedRealtime()
+    private var lastImuElapsed = -1L
+    private var consecutiveFailures = 0
+    private var fatal = false
+
+    fun start() {
+        thread.start()
+    }
+
+    fun join(timeoutMs: Long) {
+        try { thread.join(timeoutMs) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+    }
+
+    private fun runLoop() {
+        try {
+            while (true) {
+                val item = RecorderBridge.take()
+                if (item == null) {
+                    flushIfDue()
+                    continue
+                }
+                if (item is RecordItem.End) break
+                when (item) {
+                    is RecordItem.Imu -> {
+                        var elapsed = item.record.elapsedMs
+                        // Garantiza filas IMU con una base de tiempo estrictamente creciente.
+                        if (lastImuElapsed >= 0L && elapsed <= lastImuElapsed) elapsed = lastImuElapsed + 1L
+                        lastImuElapsed = elapsed
+                        writeLine(buildImuLine(item.record, elapsed))
+                    }
+                    is RecordItem.Gps -> writeLine(buildGpsLine(item))
+                    RecordItem.End -> break
+                }
+                if (fatal) break
+                flushIfDue()
+            }
+        } finally {
+            try { out.flush() } catch (_: Exception) { }
+            try { out.close() } catch (_: Exception) { }
+        }
+    }
+
+    private fun writeLine(line: String) {
+        if (fatal) return
+        try {
+            out.write(line)
+            out.newLine()
+            if (consecutiveFailures > 0) {
+                Log.i(TAG, "Escritura CSV recuperada tras $consecutiveFailures fallos")
+                consecutiveFailures = 0
+            }
+        } catch (error: Exception) {
+            registerFailure("Fallo al escribir fila CSV", error)
+        }
+    }
+
+    private fun flushIfDue() {
+        if (fatal) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastFlushElapsed < FLUSH_INTERVAL_MS) return
+        try {
+            out.flush()
+            lastFlushElapsed = now
+            if (consecutiveFailures > 0) {
+                Log.i(TAG, "Volcado CSV recuperado tras $consecutiveFailures fallos")
+                consecutiveFailures = 0
+            }
+        } catch (error: Exception) {
+            registerFailure("Fallo al volcar el CSV", error)
+        }
+    }
+
+    private fun registerFailure(context: String, error: Exception) {
+        consecutiveFailures++
+        Log.e(TAG, "$context ($consecutiveFailures)", error)
+        if (consecutiveFailures >= MAX_WRITE_FAILURES) {
+            fatal = true
+            onFatalError("Grabación detenida: no se pudo escribir en el almacenamiento.")
+        }
+    }
+
+    private fun buildImuLine(record: ImuRecord, elapsed: Long): String {
+        val sb = StringBuilder(224)
+        sb.append(record.wallTimeMs).append(',').append(elapsed).append(",IMU,")
+        appendEscaped(sb, record.chipTime)
+        // latitude, longitude, accuracy_m, speed_kmh y altitude_m no aplican a las filas IMU.
+        sb.append(",,,,,,")
+        appendFixed(sb, record.ax, 4); sb.append(',')
+        appendFixed(sb, record.ay, 4); sb.append(',')
+        appendFixed(sb, record.az, 4); sb.append(',')
+        appendFixed(sb, record.gx, 4); sb.append(',')
+        appendFixed(sb, record.gy, 4); sb.append(',')
+        appendFixed(sb, record.gz, 4); sb.append(',')
+        appendFixed(sb, record.roll, 4); sb.append(',')
+        appendFixed(sb, record.pitch, 4); sb.append(',')
+        appendFixed(sb, record.yaw, 4); sb.append(',')
+        appendFixed(sb, record.mx, 4); sb.append(',')
+        appendFixed(sb, record.my, 4); sb.append(',')
+        appendFixed(sb, record.mz, 4); sb.append(',')
+        appendFixed(sb, record.q0, 4); sb.append(',')
+        appendFixed(sb, record.q1, 4); sb.append(',')
+        appendFixed(sb, record.q2, 4); sb.append(',')
+        appendFixed(sb, record.q3, 4); sb.append(',')
+        appendFixed(sb, record.temperature, 4); sb.append(',')
+        appendFixed(sb, record.battery, 4); sb.append(',')
+        appendInt(sb, record.firmware); sb.append(',')
+        appendInt(sb, record.d0); sb.append(',')
+        appendInt(sb, record.d1); sb.append(',')
+        appendInt(sb, record.d2); sb.append(',')
+        appendInt(sb, record.d3); sb.append(',')
+        appendLong(sb, record.pressure); sb.append(',')
+        appendFixed(sb, record.baroHeight, 4); sb.append(',')
+        appendEscaped(sb, record.raw); sb.append(',')
+        appendFixed(sb, record.yawDelta, 4); sb.append(',')
+        appendFixed(sb, record.gzFused, 4); sb.append(',')
+        appendFixed(sb, record.gpsBearing, 4); sb.append(',')
+        appendInt(sb, record.curveId); sb.append(',')
+        appendEscaped(sb, record.curveDirection); sb.append(',')
+        appendFixed(sb, record.curveAngle, 4)
+        return sb.toString()
+    }
+
+    private fun buildGpsLine(item: RecordItem.Gps): String {
+        val sb = StringBuilder(96)
+        sb.append(item.wallTimeMs).append(',').append(item.elapsedMs).append(",GPS,,")
+        appendFixed(sb, item.lat, 7); sb.append(',')
+        appendFixed(sb, item.lon, 7); sb.append(',')
+        appendFixed(sb, item.accuracy, 2); sb.append(',')
+        if (item.speedKmh >= 0f) appendFixed(sb, item.speedKmh, 3)
+        sb.append(',')
+        if (item.hasAltitude) appendFixed(sb, item.altitude, 2)
+        // Resto de columnas (aceleración, giroscopio, ángulos, magnetómetro, cuaternión...) vacías.
+        repeat(32) { sb.append(',') }
+        return sb.toString()
+    }
+
+    private fun appendEscaped(sb: StringBuilder, value: String) {
+        if (value.none { it == ',' || it == '"' || it == '\n' || it == '\r' }) {
+            sb.append(value)
+            return
+        }
+        sb.append('"')
+        for (ch in value) {
+            if (ch == '"') sb.append('"')
+            sb.append(ch)
+        }
+        sb.append('"')
+    }
+
+    private fun appendInt(sb: StringBuilder, value: Int) {
+        if (value >= 0) sb.append(value)
+    }
+
+    private fun appendLong(sb: StringBuilder, value: Long) {
+        if (value >= 0L) sb.append(value)
+    }
+
+    private fun appendFixed(sb: StringBuilder, value: Float, decimals: Int) {
+        if (!value.isFinite()) return
+        appendFixed(sb, value.toDouble(), decimals)
+    }
+
+    private fun appendFixed(sb: StringBuilder, value: Double, decimals: Int) {
+        if (!value.isFinite()) return
+        val scale = POW10[decimals]
+        val scaled = Math.round(value * scale)
+        if (scaled == Long.MIN_VALUE) {
+            sb.append(value.toLong())
+            return
+        }
+        if (scaled < 0L) sb.append('-')
+        val abs = if (scaled < 0L) -scaled else scaled
+        sb.append(abs / scale)
+        if (decimals > 0) {
+            sb.append('.')
+            val frac = abs % scale
+            var div = scale / 10L
+            while (div > 0L) {
+                sb.append(((frac / div) % 10L).toInt())
+                div /= 10L
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "RecorderWriter"
+        private const val MAX_WRITE_FAILURES = 5
+        private const val FLUSH_INTERVAL_MS = 1000L
+        private val POW10 = longArrayOf(1L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L, 10_000_000L)
     }
 }

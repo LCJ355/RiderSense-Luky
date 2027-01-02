@@ -56,10 +56,41 @@ class RouteMapView @JvmOverloads constructor(
     }
     private val path = Path()
     private var tracks: List<Track> = emptyList()
+    // Límites geográficos precalculados en setTracks para no recorrer los trazados en cada onDraw.
+    private var latMin = Double.POSITIVE_INFINITY
+    private var latMax = Double.NEGATIVE_INFINITY
+    private var lonMin = Double.POSITIVE_INFINITY
+    private var lonMax = Double.NEGATIVE_INFINITY
+    private var boundsReady = false
 
     fun setTracks(value: List<Track>) {
         tracks = value
+        computeBounds()
         invalidate()
+    }
+
+    private fun computeBounds() {
+        var laMin = Double.POSITIVE_INFINITY
+        var laMax = Double.NEGATIVE_INFINITY
+        var loMin = Double.POSITIVE_INFINITY
+        var loMax = Double.NEGATIVE_INFINITY
+        for (track in tracks) {
+            val size = min(track.lat.size, track.lon.size)
+            for (i in 0 until size) {
+                val lat = track.lat[i]
+                val lon = track.lon[i]
+                if (!lat.isFinite() || !lon.isFinite()) continue
+                if (lat < laMin) laMin = lat
+                if (lat > laMax) laMax = lat
+                if (lon < loMin) loMin = lon
+                if (lon > loMax) loMax = lon
+            }
+        }
+        latMin = laMin
+        latMax = laMax
+        lonMin = loMin
+        lonMax = loMax
+        boundsReady = laMin.isFinite() && loMin.isFinite()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -77,23 +108,7 @@ class RouteMapView @JvmOverloads constructor(
         }
         canvas.drawRoundRect(0f, 0f, width, height, radius, radius, borderPaint)
 
-        var latMin = Double.POSITIVE_INFINITY
-        var latMax = Double.NEGATIVE_INFINITY
-        var lonMin = Double.POSITIVE_INFINITY
-        var lonMax = Double.NEGATIVE_INFINITY
-        for (track in tracks) {
-            val size = min(track.lat.size, track.lon.size)
-            for (i in 0 until size) {
-                val lat = track.lat[i]
-                val lon = track.lon[i]
-                if (!lat.isFinite() || !lon.isFinite()) continue
-                if (lat < latMin) latMin = lat
-                if (lat > latMax) latMax = lat
-                if (lon < lonMin) lonMin = lon
-                if (lon > lonMax) lonMax = lon
-            }
-        }
-        if (!latMin.isFinite() || !lonMin.isFinite()) {
+        if (!boundsReady) {
             canvas.drawText("Sin datos GPS", width / 2f, height / 2f + emptyPaint.textSize / 3f, emptyPaint)
             return
         }

@@ -1,18 +1,22 @@
 package com.ridersense.luky
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import java.io.File
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Recibe una ruta CSV compartida o abierta desde otra app. Pide confirmación antes de importarla y
+ * aplica los límites de tamaño, formato y número de rutas de [RouteImport].
+ */
 class ShareRouteActivity : Activity() {
-    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+    override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val uri = when (intent?.action) {
@@ -22,31 +26,50 @@ class ShareRouteActivity : Activity() {
             Intent.ACTION_VIEW -> intent.data
             else -> null
         }
-
         if (uri == null) {
             finish()
             return
         }
+        AlertDialog.Builder(this)
+            .setTitle("Importar ruta")
+            .setMessage("¿Añadir este archivo CSV a tus rutas de RiderSense-Luky?")
+            .setPositiveButton("Importar") { _, _ -> startImport(uri) }
+            .setNegativeButton("Cancelar") { _, _ -> finish() }
+            .setOnCancelListener { finish() }
+            .show()
+    }
 
-        try {
-            val directory = File(filesDir, "rides").apply { mkdirs() }
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val destination = uniqueFile(directory, "Ruta_recibida_$stamp.csv")
-            contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(destination).use { output -> input.copyTo(output) }
-            } ?: throw IllegalArgumentException("No se pudo leer el archivo recibido")
-
-            Toast.makeText(this, "Ruta recibida e importada", Toast.LENGTH_LONG).show()
-            val main = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
-                putExtra("imported_route", destination.absolutePath)
-            }
-            startActivity(main)
-        } catch (error: Exception) {
-            Toast.makeText(this, "No se pudo importar la ruta: ${error.localizedMessage ?: "archivo no v?lido"}", Toast.LENGTH_LONG).show()
-        } finally {
+    private fun startImport(uri: Uri) {
+        val directory = File(filesDir, "rides").apply { mkdirs() }
+        if (RouteImport.routeLimitReached(directory)) {
+            Toast.makeText(
+                this,
+                "Has alcanzado el máximo de rutas guardadas (${RouteImport.MAX_ROUTE_FILES}).",
+                Toast.LENGTH_LONG
+            ).show()
             finish()
+            return
         }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val destination = uniqueFile(directory, "Ruta_recibida_$stamp.csv")
+        val appContext = applicationContext
+        Thread({
+            val error = RouteImport.copyRouteCsv(appContext, uri, destination)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (error != null) {
+                    Toast.makeText(this, "No se pudo importar la ruta: $error", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this, "Ruta recibida e importada", Toast.LENGTH_LONG).show()
+                    val main = Intent(this, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        putExtra("imported_route", destination.absolutePath)
+                    }
+                    startActivity(main)
+                }
+                finish()
+            }
+        }, "RouteImport").start()
     }
 
     private fun uniqueFile(directory: File, name: String): File {

@@ -2,7 +2,8 @@ package com.ridersense.luky
 
 import java.io.BufferedReader
 import java.io.File
-import java.io.FileReader
+import java.io.FileInputStream
+import java.io.InputStreamReader
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -100,30 +101,31 @@ object RideAnalyzer {
     private const val MOVING_KMH = 5f
     /** Hueco máximo entre muestras IMU para seguir tratándolas como continuas. */
     private const val MAX_IMU_DT_MS = 1_000L
+    /** Duración máxima admitida de una ruta (24 h); evita desbordamientos con CSV manipulados. */
+    private const val MAX_RIDE_DURATION_MS = 86_400_000L
+    /** Cota de buckets de vibración en las gráficas (con 24 h se necesitan ~173.000). */
+    private const val MAX_CHART_BUCKETS = 200_000L
 
     /** Analiza un CSV de sesión. Con `includeCharts = false` se omite el remuestreo para comparativas. */
     fun analyze(file: File, thresholds: EvalThresholds, includeCharts: Boolean = true): RideAnalysis {
-        val imuT = ArrayList<Long>()
-        val imuRoll = ArrayList<Float>()
-        val imuPitch = ArrayList<Float>()
-        val imuAx = ArrayList<Float>()
-        val imuAy = ArrayList<Float>()
-        val imuAz = ArrayList<Float>()
-        val imuYaw = ArrayList<Float>()
-        val imuGz = ArrayList<Float>()
-        val imuCurveId = ArrayList<Int>()
-        val imuCurveDirection = ArrayList<String>()
-        val imuCurveAngle = ArrayList<Float>()
-        val gpsT = ArrayList<Long>()
-        val gpsSpeed = ArrayList<Float>()
-        val gpsLat = ArrayList<Double>()
-        val gpsLon = ArrayList<Double>()
+        val imuTbuf = LongBuffer()
+        val imuRollBuf = FloatBuffer()
+        val imuPitchBuf = FloatBuffer()
+        val imuAxBuf = FloatBuffer()
+        val imuAyBuf = FloatBuffer()
+        val imuAzBuf = FloatBuffer()
+        val imuYawBuf = FloatBuffer()
+        val imuGzBuf = FloatBuffer()
+        val gpsTBuf = LongBuffer()
+        val gpsSpeedBuf = FloatBuffer()
+        val gpsLatBuf = DoubleBuffer()
+        val gpsLonBuf = DoubleBuffer()
         var firstElapsed = -1L
         var lastElapsed = -1L
         var gpsRows = 0
 
         try {
-            BufferedReader(FileReader(file)).use { reader ->
+            BufferedReader(InputStreamReader(FileInputStream(file), Charsets.UTF_8)).use { reader ->
                 reader.readLine() // cabecera
                 while (true) {
                     val line = reader.readLine() ?: break
@@ -141,10 +143,10 @@ object RideAnalyzer {
                         val acc = c[6].trim().toFloatOrNull() ?: Float.NaN
                         if (!GpsQuality.isValidFix(lat, lon, acc)) continue
                         val speed = c[7].trim().toFloatOrNull()
-                        gpsT.add(elapsed)
-                        gpsSpeed.add(if (speed != null && speed.isFinite() && speed >= 0f) speed else Float.NaN)
-                        gpsLat.add(lat)
-                        gpsLon.add(lon)
+                        gpsTBuf.add(elapsed)
+                        gpsSpeedBuf.add(if (speed != null && speed.isFinite() && speed >= 0f) speed else Float.NaN)
+                        gpsLatBuf.add(lat)
+                        gpsLonBuf.add(lon)
                     } else if (type == "IMU") {
                         val roll = c[15].trim().toFloatOrNull() ?: Float.NaN
                         val pitch = c.getOrNull(16)?.trim()?.toFloatOrNull() ?: Float.NaN
@@ -153,20 +155,14 @@ object RideAnalyzer {
                         val az = c[11].trim().toFloatOrNull() ?: Float.NaN
                         val yaw = c.getOrNull(17)?.trim()?.toFloatOrNull() ?: Float.NaN
                         val gz = c.getOrNull(14)?.trim()?.toFloatOrNull() ?: Float.NaN
-                        val curveId = c.getOrNull(38)?.trim()?.toIntOrNull() ?: 0
-                        val curveDirection = c.getOrNull(39)?.trim().orEmpty()
-                        val curveAngle = c.getOrNull(40)?.trim()?.toFloatOrNull() ?: Float.NaN
-                        imuT.add(elapsed)
-                        imuRoll.add(roll)
-                        imuPitch.add(pitch)
-                        imuAx.add(ax)
-                        imuAy.add(ay)
-                        imuAz.add(az)
-                        imuYaw.add(yaw)
-                        imuGz.add(gz)
-                        imuCurveId.add(curveId)
-                        imuCurveDirection.add(curveDirection)
-                        imuCurveAngle.add(curveAngle)
+                        imuTbuf.add(elapsed)
+                        imuRollBuf.add(roll)
+                        imuPitchBuf.add(pitch)
+                        imuAxBuf.add(ax)
+                        imuAyBuf.add(ay)
+                        imuAzBuf.add(az)
+                        imuYawBuf.add(yaw)
+                        imuGzBuf.add(gz)
                     }
                 }
             }
@@ -177,6 +173,20 @@ object RideAnalyzer {
         if (firstElapsed < 0 || lastElapsed < firstElapsed) return emptyAnalysis(file)
         val t0 = firstElapsed
         val durationMs = lastElapsed - firstElapsed
+        // Un CSV manipulado con saltos enormes de elapsed podría desbordar las gráficas.
+        if (durationMs > MAX_RIDE_DURATION_MS) return emptyAnalysis(file)
+        val imuT = imuTbuf.toArray()
+        val imuRoll = imuRollBuf.toArray()
+        val imuPitch = imuPitchBuf.toArray()
+        val imuAx = imuAxBuf.toArray()
+        val imuAy = imuAyBuf.toArray()
+        val imuAz = imuAzBuf.toArray()
+        val imuYaw = imuYawBuf.toArray()
+        val imuGz = imuGzBuf.toArray()
+        val gpsT = gpsTBuf.toArray()
+        val gpsSpeed = gpsSpeedBuf.toArray()
+        val gpsLat = gpsLatBuf.toArray()
+        val gpsLon = gpsLonBuf.toArray()
         val nImu = imuT.size
         val nGps = gpsT.size
         val warnings = ArrayList<String>()
@@ -344,7 +354,7 @@ object RideAnalyzer {
         val speedAtImu = if (nImu > 0 && nGps > 0) speedAt(imuT, gpsT, gpsSpeed) else FloatArray(nImu) { Float.NaN }
         // Curvas offline con el mismo CurveDetector y criterio que en vivo.
         val detectedCurves = if (nImu >= 20) {
-            detectCurves(imuT, imuYaw, imuGz, imuRoll, speedAtImu, gpsT, gpsLat, gpsLon, gpsSpeed)
+            detectCurves(imuT, imuYaw, imuGz, imuRoll, speedAtImu, gpsT, gpsLat, gpsLon)
         } else emptyList()
         val maxCurveAngle = detectedCurves.maxOfOrNull { it.angleDeg }
         if (detectedCurves.isNotEmpty()) {
@@ -399,7 +409,6 @@ object RideAnalyzer {
                 val gated = roll.isFinite() && speed.isFinite() && speed >= minSpeed
                 if (!gated) {
                     if (inSeg) {
-                        curvesScore = curvesScore // sin efecto; se cierra el segmento abajo
                         if (segOverMs >= 500f) addLeanEvent(curveEvents, segStart, segLast, segPeak, segOverMs, thrLean, t0)
                         inSeg = false
                     }
@@ -686,33 +695,32 @@ object RideAnalyzer {
             "${fmt(peak, 0)} °/s", 4f))
     }
 
-    /** Media móvil de 250 ms sobre el roll para quitar ruido sin retrasar las curvas. */
-    private fun filterRoll(times: List<Long>, values: List<Float>): FloatArray {
+    /** Media móvil de 250 ms sobre el roll para quitar ruido sin retrasar las curvas (O(n) con prefijos). */
+    private fun filterRoll(times: LongArray, values: FloatArray): FloatArray {
         val n = times.size
         val prefix = DoubleArray(n + 1)
+        val prefixValid = IntArray(n + 1)
         val valid = BooleanArray(n)
         for (i in 0 until n) {
             val v = values[i]
-            valid[i] = v.isFinite()
-            prefix[i + 1] = prefix[i] + (if (valid[i]) v.toDouble() else 0.0)
+            val ok = v.isFinite()
+            valid[i] = ok
+            prefix[i + 1] = prefix[i] + (if (ok) v.toDouble() else 0.0)
+            prefixValid[i + 1] = prefixValid[i] + (if (ok) 1 else 0)
         }
         val out = FloatArray(n) { Float.NaN }
         var left = 0
         var right = 0
         for (i in 0 until n) {
             val center = times[i]
-            while (left < n && times[left] < center - 125) left++
-            while (right < n && times[right] <= center + 125) right++
+            while (left < n && times[left] < center - 125L) left++
+            while (right < n && times[right] <= center + 125L) right++
             if (!valid[i]) continue
-            var sum = 0.0
-            var count = 0
-            for (k in left until right) {
-                if (valid[k]) {
-                    sum += values[k]
-                    count++
-                }
+            val count = prefixValid[right] - prefixValid[left]
+            if (count > 0) {
+                val sum = prefix[right] - prefix[left]
+                out[i] = (sum / count).toFloat()
             }
-            if (count > 0) out[i] = (sum / count).toFloat()
         }
         return out
     }
@@ -723,8 +731,8 @@ object RideAnalyzer {
      * inclinación alta y cambios bruscos ya la calcula el bloque a partir de los umbrales.
      */
     private fun detectCurves(
-        imuT: List<Long>, imuYaw: List<Float>, imuGz: List<Float>, imuRoll: List<Float>,
-        speedAtImu: FloatArray, gpsT: List<Long>, gpsLat: List<Double>, gpsLon: List<Double>, gpsSpeed: List<Float>
+        imuT: LongArray, imuYaw: FloatArray, imuGz: FloatArray, imuRoll: FloatArray,
+        speedAtImu: FloatArray, gpsT: LongArray, gpsLat: DoubleArray, gpsLon: DoubleArray
     ): List<CurveDetector.Curve> {
         if (imuT.size < 20) return emptyList()
         val detector = CurveDetector()
@@ -733,6 +741,7 @@ object RideAnalyzer {
         var lastBearing = Float.NaN
         var lastLat = Double.NaN
         var lastLon = Double.NaN
+        val firstT = imuT[0]
         for (i in imuT.indices) {
             val t = imuT[i]
             while (p < gpsT.size && gpsT[p] <= t) {
@@ -747,16 +756,16 @@ object RideAnalyzer {
             }
             val gpsBearing = if (p > 0 && t - gpsT[p - 1] <= 3500) lastBearing else Float.NaN
             val closed = detector.process(
-                elapsedMs = t - (imuT.firstOrNull() ?: 0L),
-                yawDeg = imuYaw.getOrElse(i) { Float.NaN },
-                gyroZDps = imuGz.getOrElse(i) { Float.NaN },
-                rollDeg = imuRoll.getOrElse(i) { Float.NaN },
-                speedKmh = speedAtImu.getOrElse(i) { Float.NaN },
+                elapsedMs = t - firstT,
+                yawDeg = imuYaw[i],
+                gyroZDps = imuGz[i],
+                rollDeg = imuRoll[i],
+                speedKmh = speedAtImu[i],
                 gpsBearingDeg = gpsBearing
             )
             if (closed != null) result += closed
         }
-        val tail = detector.flush((imuT.lastOrNull() ?: 0L) - (imuT.firstOrNull() ?: 0L))
+        val tail = detector.flush(imuT[imuT.size - 1] - firstT)
         if (tail != null) result += tail
         return result
     }
@@ -776,7 +785,7 @@ object RideAnalyzer {
         return bearing
     }
 
-    private fun speedAt(times: List<Long>, gpsT: List<Long>, gpsSpeed: List<Float>): FloatArray {
+    private fun speedAt(times: LongArray, gpsT: LongArray, gpsSpeed: FloatArray): FloatArray {
         val n = times.size
         val out = FloatArray(n) { Float.NaN }
         var p = 0
@@ -788,14 +797,17 @@ object RideAnalyzer {
         return out
     }
 
-    /** |valor - media móvil de 500 ms| de un eje: vibración de alta frecuencia en g. */
-    private fun highPassAbs(times: List<Long>, mag: List<Float>): FloatArray {
+    /** |valor - media móvil de 500 ms| de un eje: vibración de alta frecuencia en g (O(n) con prefijos). */
+    private fun highPassAbs(times: LongArray, mag: FloatArray): FloatArray {
         val n = times.size
         val prefix = DoubleArray(n + 1)
+        val prefixValid = IntArray(n + 1)
         val valid = BooleanArray(n)
         for (i in 0 until n) {
-            valid[i] = mag[i].isFinite()
-            prefix[i + 1] = prefix[i] + (if (valid[i]) mag[i].toDouble() else 0.0)
+            val ok = mag[i].isFinite()
+            valid[i] = ok
+            prefix[i + 1] = prefix[i] + (if (ok) mag[i].toDouble() else 0.0)
+            prefixValid[i + 1] = prefixValid[i] + (if (ok) 1 else 0)
         }
         val out = FloatArray(n) { Float.NaN }
         val halfWindow = ImuDerived.VIBRATION_WINDOW_MS / 2L
@@ -806,15 +818,11 @@ object RideAnalyzer {
             while (left < n && times[left] < center - halfWindow) left++
             while (right < n && times[right] <= center + halfWindow) right++
             if (!valid[i]) continue
-            var sum = 0.0
-            var count = 0
-            for (k in left until right) {
-                if (valid[k]) {
-                    sum += mag[k]
-                    count++
-                }
+            val count = prefixValid[right] - prefixValid[left]
+            if (count > 0) {
+                val mean = (prefix[right] - prefix[left]) / count
+                out[i] = abs(mag[i] - mean.toFloat())
             }
-            if (count > 0) out[i] = abs(mag[i] - (sum / count).toFloat())
         }
         return out
     }
@@ -823,15 +831,15 @@ object RideAnalyzer {
     private fun buildCharts(
         durationMs: Long,
         t0: Long,
-        imuT: List<Long>,
+        imuT: LongArray,
         filteredRoll: FloatArray,
-        imuPitch: List<Float>,
+        imuPitch: FloatArray,
         hpAbs: FloatArray,
-        gpsT: List<Long>,
-        gpsSpeed: List<Float>,
+        gpsT: LongArray,
+        gpsSpeed: FloatArray,
         gpsDistKm: FloatArray,
-        gpsLat: List<Double>,
-        gpsLon: List<Double>,
+        gpsLat: DoubleArray,
+        gpsLon: DoubleArray,
         curves: List<ChartCurve>
     ): AnalysisCharts {
         val nImu = imuT.size
@@ -851,12 +859,12 @@ object RideAnalyzer {
         val latOut = DoubleArray(count) { Double.NaN }
         val lonOut = DoubleArray(count) { Double.NaN }
 
-        // Buckets de 500 ms con la media cuadrática de la vibración.
-        val bucketCount = (durationMs / 500L).toInt() + 1
+        // Buckets de 500 ms con la media cuadrática de la vibración (cota por seguridad).
+        val bucketCount = ((durationMs / 500L) + 1L).coerceAtMost(MAX_CHART_BUCKETS).toInt()
         val sumSq = DoubleArray(bucketCount)
         val sums = IntArray(bucketCount)
         for (i in 0 until nImu) {
-            val v = hpAbs.getOrElse(i) { Float.NaN }
+            val v = if (i < hpAbs.size) hpAbs[i] else Float.NaN
             if (!v.isFinite()) continue
             val bucket = ((imuT[i] - t0) / 500L).toInt().coerceIn(0, bucketCount - 1)
             sumSq[bucket] += v.toDouble() * v.toDouble()
@@ -873,12 +881,12 @@ object RideAnalyzer {
             while (pImu + 1 < nImu && imuT[pImu + 1] <= abs) pImu++
             var roll = Float.NaN
             if (nImu > 0 && abs >= imuT[pImu] && abs - imuT[pImu] <= imuToleranceMs) {
-                val r = filteredRoll.getOrElse(pImu) { Float.NaN }
+                val r = filteredRoll[pImu]
                 if (r.isFinite()) roll = r
             }
             var pitch = Float.NaN
             if (nImu > 0 && abs >= imuT[pImu] && abs - imuT[pImu] <= imuToleranceMs) {
-                val p = imuPitch.getOrElse(pImu) { Float.NaN }
+                val p = imuPitch[pImu]
                 if (p.isFinite()) pitch = p
             }
             while (pGps + 1 < nGps && gpsT[pGps + 1] <= abs) pGps++
@@ -889,14 +897,14 @@ object RideAnalyzer {
             }
             var distance = Float.NaN
             if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= gpsToleranceMs) {
-                val d = gpsDistKm.getOrElse(pGps) { Float.NaN }
+                val d = gpsDistKm[pGps]
                 if (d.isFinite()) distance = d
             }
             var lat = Double.NaN
             var lon = Double.NaN
             if (nGps > 0 && abs >= gpsT[pGps] && abs - gpsT[pGps] <= gpsToleranceMs) {
-                val la = gpsLat.getOrElse(pGps) { Double.NaN }
-                val lo = gpsLon.getOrElse(pGps) { Double.NaN }
+                val la = gpsLat[pGps]
+                val lo = gpsLon[pGps]
                 if (la.isFinite() && lo.isFinite()) {
                     lat = la
                     lon = lo

@@ -20,10 +20,13 @@ object GpsQuality {
         return true
     }
 
-    /** Edad del fix respecto al reloj monotónico; 0 si el proveedor no informa de la marca. */
+    /**
+     * Edad del fix respecto al reloj monotónico. Si el proveedor no informa de la marca de tiempo
+     * se devuelve un valor enorme para que el fix se descarte por no poder garantizar su frescura.
+     */
     fun ageMs(location: Location): Long {
         val timestampNs = location.elapsedRealtimeNanos
-        if (timestampNs <= 0L) return 0L
+        if (timestampNs <= 0L) return Long.MAX_VALUE
         val age = (SystemClock.elapsedRealtimeNanos() - timestampNs) / 1_000_000L
         return age.coerceAtLeast(0L)
     }

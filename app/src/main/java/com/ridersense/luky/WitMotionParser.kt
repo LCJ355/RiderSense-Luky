@@ -2,7 +2,10 @@ package com.ridersense.luky
 
 import java.util.Locale
 
-/** Decodifica las tramas estándar WitMotion 0x55 de 11 bytes y conserva el hexadecimal original. */
+/**
+ * Decodifica las tramas estándar WitMotion 0x55 de 11 bytes y las muestras completas 0x61 de 20.
+ * Usa un búfer ByteArray compacto (sin boxing ni removeAt(0)) para el flujo de 100 Hz del BLE.
+ */
 class WitMotionParser {
     data class Sample(
         val type: Int,
@@ -18,47 +21,84 @@ class WitMotionParser {
         val rawHex: String = ""
     )
 
-    private val pending = ArrayList<Int>()
+    private var buffer = ByteArray(INITIAL_BUFFER)
+    private var size = 0
 
     fun feed(bytes: ByteArray): List<Sample> {
-        bytes.forEach { pending.add(it.toInt() and 0xFF) }
-        val output = mutableListOf<Sample>()
-        while (pending.size >= 2) {
-            val header = pending.indexOf(HEADER)
+        append(bytes)
+        val output = ArrayList<Sample>(4)
+        while (size >= 2) {
+            var header = -1
+            for (i in 0 until size) {
+                if (buffer[i] == HEADER) {
+                    header = i
+                    break
+                }
+            }
             if (header < 0) {
-                pending.clear()
+                size = 0
                 break
             }
-            if (header > 0) repeat(header) { pending.removeAt(0) }
-            if (pending.size < 2) break
-            val type = pending[1]
+            if (header > 0) discard(header)
+            if (size < 2) break
+            val type = buffer[1].toInt() and 0xFF
             val frameSize = when {
                 type == PACKET_61 -> FRAME_SIZE_61
                 type in 0x50..0x5F -> FRAME_SIZE
                 else -> {
-                    pending.removeAt(0)
+                    discard(1)
                     continue
                 }
             }
-            if (pending.size < frameSize) break
+            if (size < frameSize) break
             if (type != PACKET_61) {
-                val checksum = (0 until frameSize - 1).sumOf { pending[it] } and 0xFF
-                if (checksum != pending[frameSize - 1]) {
-                    pending.removeAt(0)
+                var checksum = 0
+                for (i in 0 until frameSize - 1) checksum += buffer[i].toInt() and 0xFF
+                if ((checksum and 0xFF) != (buffer[frameSize - 1].toInt() and 0xFF)) {
+                    discard(1)
                     continue
                 }
             }
-            val frame = pending.take(frameSize)
-            repeat(frameSize) { pending.removeAt(0) }
-            val sample = decode(type, frame).copy(
-                rawHex = frame.joinToString("") { it.toString(16).padStart(2, '0').uppercase() }
-            )
-            output += sample
+            val frame = IntArray(frameSize) { buffer[it].toInt() and 0xFF }
+            discard(frameSize)
+            val sample = decode(type, frame).copy(rawHex = toHex(frame, frameSize))
+            output.add(sample)
         }
         return output
     }
 
-    private fun decode(type: Int, f: List<Int>): Sample {
+    private fun append(bytes: ByteArray) {
+        if (size + bytes.size > buffer.size) {
+            var newSize = buffer.size
+            while (newSize < size + bytes.size) newSize *= 2
+            buffer = buffer.copyOf(newSize)
+        }
+        System.arraycopy(bytes, 0, buffer, size, bytes.size)
+        size += bytes.size
+    }
+
+    /** Descarta los primeros [count] bytes pendientes compactando el resto al inicio. */
+    private fun discard(count: Int) {
+        if (count >= size) {
+            size = 0
+            return
+        }
+        System.arraycopy(buffer, count, buffer, 0, size - count)
+        size -= count
+    }
+
+    private fun toHex(frame: IntArray, count: Int): String {
+        val chars = CharArray(count * 2)
+        var j = 0
+        for (i in 0 until count) {
+            val value = frame[i] and 0xFF
+            chars[j++] = HEX_CHARS[value ushr 4]
+            chars[j++] = HEX_CHARS[value and 0x0F]
+        }
+        return String(chars)
+    }
+
+    private fun decode(type: Int, f: IntArray): Sample {
         val x = signed16(f[3], f[2])
         val y = signed16(f[5], f[4])
         val z = signed16(f[7], f[6])
@@ -113,18 +153,20 @@ class WitMotionParser {
 
     private fun unsigned16(high: Int, low: Int): Int = ((high and 0xFF) shl 8) or (low and 0xFF)
 
-    private fun unsigned32(frame: List<Int>, offset: Int): Long =
+    private fun unsigned32(frame: IntArray, offset: Int): Long =
         (frame[offset].toLong() and 0xFF) or
             ((frame[offset + 1].toLong() and 0xFF) shl 8) or
             ((frame[offset + 2].toLong() and 0xFF) shl 16) or
             ((frame[offset + 3].toLong() and 0xFF) shl 24)
 
-    private fun signed32(frame: List<Int>, offset: Int): Int = unsigned32(frame, offset).toInt()
+    private fun signed32(frame: IntArray, offset: Int): Int = unsigned32(frame, offset).toInt()
 
     companion object {
-        private const val HEADER = 0x55
+        private val HEADER = 0x55.toByte()
         private const val FRAME_SIZE = 11
         private const val PACKET_61 = 0x61
         private const val FRAME_SIZE_61 = 20
+        private const val INITIAL_BUFFER = 256
+        private val HEX_CHARS = "0123456789ABCDEF".toCharArray()
     }
 }
