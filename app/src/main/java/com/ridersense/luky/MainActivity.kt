@@ -162,8 +162,20 @@ class MainActivity : Activity(), RecorderBridge.Listener {
     private var gpsUpdatesActive = false
     private var samplerActive = false
     private var reconnectAttempted = false
+    /** Reconexión automática en curso al volver a la fuente WT901 desde el teléfono. */
+    private var reconnectInProgress = false
+    private var reconnectAttemptsLeft = 0
+    private var reconnectDevice: BluetoothDevice? = null
+    private val reconnectRetryRunnable = Runnable { attemptAutoReconnect() }
     private var connectedDeviceAddress: String? = null
     private var connectedDeviceName: String? = null
+    /** Último estado pintado del sensor para restaurarlo si Configuración se construye tarde. */
+    private var sensorStatusText = "Desconectado"
+    private var sensorStatusTextColor = secondary
+    private var sensorStatusPill = "SIN SENSOR"
+    private var sensorStatusPillColor = secondary
+    private var sensorButtonLabel = "Conectar sensor"
+    private var sensorButtonFilled = true
     @Volatile
     private var lastFixElapsed = 0L
     /** Caché del estado de grabación para no leer SharedPreferences en cada muestra BLE. */
@@ -410,10 +422,10 @@ class MainActivity : Activity(), RecorderBridge.Listener {
 
     private val connectionTimeout = Runnable {
         if (bluetoothGatt != null && !channelActive) {
-            closeGatt()
-            setSensorStatus("No se pudo conectar con el sensor", warning, "SIN SENSOR", secondary)
-            setSensorButton("Conectar sensor")
-            toast("Comprueba que el sensor esté encendido y cerca.")
+            onGattAttemptFailed(
+                "No se pudo conectar con el sensor", warning, "SIN SENSOR", secondary,
+                "Comprueba que el sensor esté encendido y cerca."
+            )
         }
     }
 
@@ -543,18 +555,14 @@ class MainActivity : Activity(), RecorderBridge.Listener {
                 }
                 when {
                     status != BluetoothGatt.GATT_SUCCESS -> {
-                        closeGatt()
-                        setSensorStatus("Error de conexión Bluetooth ($status)", warning, "ERROR", warning)
-                        setSensorButton("Conectar sensor")
+                        onGattAttemptFailed("Error de conexión Bluetooth ($status)", warning, "ERROR", warning)
                     }
                     newState == BluetoothGatt.STATE_CONNECTED -> {
                         setSensorStatus("Conectado · leyendo sensor", ink, "CONECTADO", lime)
                         try { gatt.discoverServices() } catch (_: SecurityException) { }
                     }
                     newState == BluetoothGatt.STATE_DISCONNECTED -> {
-                        closeGatt()
-                        setSensorStatus("Desconectado", secondary, "SIN SENSOR", secondary)
-                        setSensorButton("Conectar sensor")
+                        onGattAttemptFailed("Desconectado", secondary, "SIN SENSOR", secondary)
                     }
                 }
             }
@@ -618,6 +626,7 @@ class MainActivity : Activity(), RecorderBridge.Listener {
                 }
                 runOnUiThread {
                     if (gatt !== bluetoothGatt) return@runOnUiThread
+                    cancelAutoReconnect()
                     stopPhoneSensors()
                     resetImuStreamState()
                     setSensorStatus("WT901 conectado", ink, "SENSOR ACTIVO", lime)
@@ -754,6 +763,7 @@ class MainActivity : Activity(), RecorderBridge.Listener {
         stopLiveGps()
         handler.removeCallbacksAndMessages(null)
         if (isScanning) stopScan()
+        cancelAutoReconnect()
         closeGatt()
         if (RecorderBridge.listener === this) RecorderBridge.listener = null
         try { unregisterReceiver(appReceiver) } catch (_: Exception) { }
@@ -1194,7 +1204,10 @@ class MainActivity : Activity(), RecorderBridge.Listener {
                 5 -> {
                     content.addView(infoHeading("Versión instalada: $version"))
                     content.addView(infoParagraph(
-                        "V-1.9\n" +
+                        "V-1.10\n" +
+                            "• Al volver de los sensores del teléfono al WT901 se reconecta automáticamente con el último sensor hasta dos intentos; se puede cancelar durante el proceso y, si no responde, avisa y deja disponible «Conectar sensor».\n" +
+                            "• Configuración › SENSOR muestra el estado real del sensor aunque la pantalla se abra después de conectarlo.\n\n" +
+                            "V-1.9\n" +
                             "• Grabación: las muestras IMU se formatean y escriben en un hilo dedicado, sin Broadcast de alta frecuencia; menos consumo y más fluidez.\n" +
                             "• Importación de rutas con confirmación, validación del CSV y límites de 50 MB y 300 rutas; enlaces externos solo HTTPS de GitHub; credenciales de firma fuera del repositorio; R8 activado en release.\n" +
                             "• Rendimiento: análisis con arrays primitivos y vibración/curvas O(n), pantallas construidas al mostrarse, parser BLE sin boxing, caché de etiquetas en las gráficas, límites del mapa precalculados y rutas compartidas sin duplicar en caché.\n" +
@@ -1865,7 +1878,13 @@ class MainActivity : Activity(), RecorderBridge.Listener {
         }
         sensorCard.addView(rxDebugValue)
         sensorButton = button("Conectar sensor", lime, background).apply {
-            setOnClickListener { if (isScanning) finishScan() else ensurePermissions(ACTION_SCAN) }
+            setOnClickListener {
+                when {
+                    reconnectInProgress -> cancelSourceReconnect()
+                    isScanning -> finishScan()
+                    else -> ensurePermissions(ACTION_SCAN)
+                }
+            }
         }
         sensorCard.addView(sensorButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)))
         disconnectButton = button("Desconectar", Color.TRANSPARENT, danger).apply {
@@ -2027,7 +2046,11 @@ class MainActivity : Activity(), RecorderBridge.Listener {
             prefs.edit().putBoolean(KEY_AUTO_RECONNECT, checked).apply()
         }
         sensorCard.addView(
-            switchRow("Reconexión automática", "Recuerda el último sensor y reconecta al abrir la app", autoReconnectSwitch),
+            switchRow(
+                "Reconexión automática",
+                "Recuerda el último sensor y reconecta al abrir la app o al volver desde el teléfono",
+                autoReconnectSwitch
+            ),
             topMargin(14)
         )
         filterSwitch = settingsSwitch(filterWitMotion) { checked ->
@@ -2039,8 +2062,9 @@ class MainActivity : Activity(), RecorderBridge.Listener {
             topMargin(10)
         )
         sensorSettingsContainer?.addView(sensorCard)
-        setSensorStatus("Desconectado", secondary, "SIN SENSOR", secondary)
-        setSensorButton("Conectar sensor")
+        // Restaura el estado real: Configuración puede construirse después de conectar el sensor.
+        setSensorStatus(sensorStatusText, sensorStatusTextColor, sensorStatusPill, sensorStatusPillColor)
+        setSensorButton(sensorButtonLabel, sensorButtonFilled)
 
         // --- GPS del teléfono ---
         sensorSettingsContainer?.addView(
@@ -2330,6 +2354,10 @@ class MainActivity : Activity(), RecorderBridge.Listener {
      * ACTIVANDO, CONECTADO, ERROR, SIN CANAL o SIN SENSOR.
      */
     private fun setSensorStatus(text: String, color: Int, pill: String, pillColor: Int) {
+        sensorStatusText = text
+        sensorStatusTextColor = color
+        sensorStatusPill = pill
+        sensorStatusPillColor = pillColor
         if (::connectionValue.isInitialized) {
             connectionValue.text = text
             connectionValue.setTextColor(color)
@@ -2366,6 +2394,8 @@ class MainActivity : Activity(), RecorderBridge.Listener {
     }
 
     private fun setSensorButton(label: String, filled: Boolean = true) {
+        sensorButtonLabel = label
+        sensorButtonFilled = filled
         if (!::sensorButton.isInitialized) return
         sensorButton.text = label
         if (filled) {
@@ -2407,6 +2437,7 @@ class MainActivity : Activity(), RecorderBridge.Listener {
     }
 
     private fun disconnectSensor() {
+        cancelAutoReconnect()
         handler.removeCallbacks(connectionTimeout)
         closeGatt()
         setSensorStatus("Desconectado", secondary, "SIN SENSOR", secondary)
@@ -2665,6 +2696,7 @@ class MainActivity : Activity(), RecorderBridge.Listener {
                 stopScan()
                 setSensorButton("Conectar sensor")
             }
+            cancelAutoReconnect()
             closeGatt()
             startPhoneSensors()
             if (phoneSensorsActive) {
@@ -2682,6 +2714,7 @@ class MainActivity : Activity(), RecorderBridge.Listener {
             setSensorButton("Conectar sensor")
             updateConnectedDeviceLabel()
             updateDisconnectVisibility()
+            startSourceReconnect()
         }
         updateSensorSourceUi()
     }
@@ -3332,6 +3365,130 @@ class MainActivity : Activity(), RecorderBridge.Listener {
         connectTo(device, auto = true)
     }
 
+    /**
+     * Al volver de los sensores del teléfono a WT901, intenta reconectar con el último sensor
+     * hasta dos veces. Si no responde, avisa y deja disponible la conexión manual.
+     */
+    @SuppressLint("MissingPermission")
+    private fun startSourceReconnect() {
+        cancelAutoReconnect()
+        if (!autoReconnect) return
+        val address = connectedDeviceAddress
+            ?: prefs.getString(KEY_LAST_DEVICE_ADDRESS, null)?.takeIf { it.isNotBlank() }
+            ?: return
+        if (connectedDeviceName.isNullOrBlank()) {
+            connectedDeviceName = prefs.getString(KEY_LAST_DEVICE_NAME, null)
+        }
+        val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
+        val adapter = manager.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            toast("Activa Bluetooth para reconectar con el sensor.")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 31 &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            toast("Permiso Bluetooth denegado: no se puede reconectar.")
+            return
+        }
+        val device = try { adapter.getRemoteDevice(address) } catch (_: Exception) { null }
+        if (device == null) {
+            toast("No se pudo reconectar con el sensor: dirección Bluetooth no válida.")
+            return
+        }
+        connectedDeviceAddress = address
+        reconnectDevice = device
+        reconnectAttemptsLeft = AUTO_RECONNECT_ATTEMPTS
+        reconnectInProgress = true
+        attemptAutoReconnect()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun attemptAutoReconnect() {
+        if (!reconnectInProgress) return
+        if (sensorSource != SENSOR_SOURCE_BLE) {
+            cancelAutoReconnect()
+            return
+        }
+        val device = reconnectDevice
+        if (device == null || reconnectAttemptsLeft <= 0) {
+            finishSourceReconnectFailure()
+            return
+        }
+        val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
+        val adapter = manager.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            finishSourceReconnectFailure("No se pudo reconectar: Bluetooth desactivado.")
+            return
+        }
+        connectTo(device, auto = true)
+    }
+
+    private fun scheduleNextReconnectAttempt() {
+        val attempt = AUTO_RECONNECT_ATTEMPTS - reconnectAttemptsLeft + 1
+        setSensorStatus(
+            "Reconectando con ${connectedDeviceName ?: "el último sensor"}… " +
+                "(intento $attempt de $AUTO_RECONNECT_ATTEMPTS)",
+            ink, "RECONECTANDO", warning
+        )
+        setSensorButton("Cancelar reconexión", filled = false)
+        handler.removeCallbacks(reconnectRetryRunnable)
+        handler.postDelayed(reconnectRetryRunnable, AUTO_RECONNECT_RETRY_DELAY_MS)
+    }
+
+    private fun finishSourceReconnectFailure(detail: String? = null) {
+        val name = connectedDeviceName ?: "el sensor"
+        cancelAutoReconnect()
+        closeGatt()
+        setSensorStatus("No se pudo reconectar con $name", warning, "SIN SENSOR", warning)
+        setSensorButton("Conectar sensor")
+        toast(
+            detail
+                ?: "No se pudo reconectar tras $AUTO_RECONNECT_ATTEMPTS intentos. " +
+                    "Enciende el sensor y acércalo."
+        )
+    }
+
+    /** Cancela los reintentos pendientes y limpia el estado de reconexión automática. */
+    private fun cancelAutoReconnect() {
+        handler.removeCallbacks(reconnectRetryRunnable)
+        reconnectInProgress = false
+        reconnectAttemptsLeft = 0
+        reconnectDevice = null
+    }
+
+    /** El usuario pulsa «Cancelar reconexión» durante los reintentos. */
+    private fun cancelSourceReconnect() {
+        cancelAutoReconnect()
+        closeGatt()
+        setSensorStatus("Desconectado", secondary, "SIN SENSOR", secondary)
+        setSensorButton("Conectar sensor")
+    }
+
+    /** Registra un intento fallido; solo debe llamarse desde el hilo principal. */
+    private fun onGattAttemptFailed(
+        statusText: String,
+        textColor: Int,
+        badge: String,
+        badgeColor: Int,
+        toastText: String? = null
+    ) {
+        if (reconnectInProgress) {
+            closeGatt()
+            reconnectAttemptsLeft = (reconnectAttemptsLeft - 1).coerceAtLeast(0)
+            if (reconnectAttemptsLeft > 0) {
+                scheduleNextReconnectAttempt()
+            } else {
+                finishSourceReconnectFailure()
+            }
+            return
+        }
+        closeGatt()
+        setSensorStatus(statusText, textColor, badge, badgeColor)
+        setSensorButton("Conectar sensor")
+        if (toastText != null) toast(toastText)
+    }
+
     private fun refreshMetrics() {
         if (!::speedValue.isInitialized) return
         if (currentScreen == SCREEN_HOME) {
@@ -3848,6 +4005,7 @@ class MainActivity : Activity(), RecorderBridge.Listener {
             toast("Este móvil no ofrece escaneo Bluetooth LE.")
             return
         }
+        cancelAutoReconnect()
         // Al buscar otro sensor se cierra el enlace actual: el WT901 solo se anuncia si está desconectado.
         if (bluetoothGatt != null || channelActive) {
             closeGatt()
@@ -3946,23 +4104,34 @@ class MainActivity : Activity(), RecorderBridge.Listener {
     @SuppressLint("MissingPermission")
     private fun connectTo(device: BluetoothDevice, auto: Boolean = false) {
         try {
+            if (!auto) cancelAutoReconnect()
             closeGatt()
             connectedDeviceAddress = device.address
-            connectedDeviceName = try { device.name } catch (_: SecurityException) { connectedDeviceName }
+            val resolvedName = try { device.name } catch (_: SecurityException) { null }
+            if (!resolvedName.isNullOrBlank()) {
+                connectedDeviceName = resolvedName
+            } else if (!auto) {
+                connectedDeviceName = null
+            }
             if (auto) {
+                val detail = if (reconnectInProgress) {
+                    val attempt = AUTO_RECONNECT_ATTEMPTS - reconnectAttemptsLeft + 1
+                    " (intento $attempt de $AUTO_RECONNECT_ATTEMPTS)"
+                } else ""
                 setSensorStatus(
-                    "Reconectando con ${connectedDeviceName ?: "el último sensor"}…",
+                    "Reconectando con ${connectedDeviceName ?: "el último sensor"}…$detail",
                     ink, "RECONECTANDO", warning
                 )
             } else {
                 setSensorStatus("Conectando…", ink, "CONECTANDO", warning)
             }
-            setSensorButton("Buscar otro sensor", filled = false)
+            setSensorButton(if (reconnectInProgress) "Cancelar reconexión" else "Buscar otro sensor", filled = false)
             val gatt = device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             if (gatt == null) {
-                setSensorStatus("Desconectado", secondary, "SIN SENSOR", secondary)
-                setSensorButton("Conectar sensor")
-                toast("No se pudo iniciar la conexión Bluetooth.")
+                onGattAttemptFailed(
+                    "Desconectado", secondary, "SIN SENSOR", secondary,
+                    "No se pudo iniciar la conexión Bluetooth."
+                )
                 return
             }
             bluetoothGatt = gatt
@@ -3971,7 +4140,10 @@ class MainActivity : Activity(), RecorderBridge.Listener {
             handler.removeCallbacks(connectionTimeout)
             handler.postDelayed(connectionTimeout, CONNECTION_TIMEOUT_MS)
         } catch (_: SecurityException) {
-            toast("No se pudo conectar: permiso Bluetooth denegado.")
+            onGattAttemptFailed(
+                "Desconectado", secondary, "SIN SENSOR", secondary,
+                "No se pudo conectar: permiso Bluetooth denegado."
+            )
         }
     }
 
@@ -4012,9 +4184,7 @@ class MainActivity : Activity(), RecorderBridge.Listener {
     private fun failSensor(message: String) {
         handler.post {
             if (bluetoothGatt == null) return@post
-            closeGatt()
-            setSensorStatus(message, warning, "ERROR", warning)
-            setSensorButton("Conectar sensor")
+            onGattAttemptFailed(message, warning, "ERROR", warning)
         }
     }
 
@@ -7300,6 +7470,8 @@ class MainActivity : Activity(), RecorderBridge.Listener {
         private const val ACTION_GPS = "gps"
         private const val ACTION_LIVE_GPS = "live_gps"
         private const val CONNECTION_TIMEOUT_MS = 10_000L
+        private const val AUTO_RECONNECT_ATTEMPTS = 2
+        private const val AUTO_RECONNECT_RETRY_DELAY_MS = 1_500L
         /** Refresco de la interfaz en vivo en Inicio/Ver/Configuración: 66 ms (≈15 Hz). */
         private const val UI_REFRESH_MS = 66L
         /** Paso bajo de la actitud por gravedad del teléfono (≈0,15 s de respuesta a 50 Hz). */

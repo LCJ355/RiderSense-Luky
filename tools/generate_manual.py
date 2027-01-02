@@ -165,7 +165,7 @@ class ManualDoc(BaseDocTemplate):
             rightMargin=MARGIN_X,
             topMargin=MARGIN_TOP,
             bottomMargin=MARGIN_BOTTOM,
-            title="RiderSense-Luky - Manual de instalación, uso y configuración (V-1.9)",
+            title="RiderSense-Luky - Manual de instalación, uso y configuración (V-1.10)",
             author="RiderSense-Luky",
             subject="Manual de usuario",
             **kwargs,
@@ -191,7 +191,7 @@ class ManualDoc(BaseDocTemplate):
         canv.setFont("Helvetica-Bold", 9)
         canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 1.85 * cm, "MANUAL DE USUARIO")
         canv.setFont("Helvetica", 9)
-        canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 2.35 * cm, "V-1.9")
+        canv.drawRightString(PAGE_W - MARGIN_X, PAGE_H - 2.35 * cm, "V-1.10")
         canv.restoreState()
 
     def draw_body(self, canv, doc):
@@ -207,7 +207,7 @@ class ManualDoc(BaseDocTemplate):
         canv.setFillColor(MUTED)
         canv.drawRightString(
             PAGE_W - doc.rightMargin, PAGE_H - 1.08 * cm,
-            "Manual de instalaci\u00f3n, uso y configuraci\u00f3n \u00b7 V-1.9",
+            "Manual de instalaci\u00f3n, uso y configuraci\u00f3n \u00b7 V-1.10",
         )
         canv.setFont("Helvetica", 7.5)
         canv.drawString(doc.leftMargin, 0.78 * cm, "github.com/LCJ355/RiderSense-Luky")
@@ -239,7 +239,7 @@ def build_story():
     ))
     story.append(Spacer(1, 0.9 * cm))
     cover_info = Table(
-        [[P("<b>Versi\u00f3n de la aplicaci\u00f3n</b><br/>RiderSense-Luky 1.9 (V-1.9)", "CoverInfo"),
+        [[P("<b>Versi\u00f3n de la aplicaci\u00f3n</b><br/>RiderSense-Luky 1.10 (V-1.10)", "CoverInfo"),
           P("<b>Requisitos</b><br/>Android 11 o superior, GPS y Bluetooth LE (opcional WT901)", "CoverInfo")],
          [P("<b>Repositorio</b><br/>github.com/LCJ355/RiderSense-Luky", "CoverInfo"),
           P("<b>Descargas y actualizaciones</b><br/>github.com/LCJ355/RiderSense-Luky/releases", "CoverInfo")]],
@@ -292,8 +292,13 @@ def build_story():
         "proceden siempre del <b>GPS del tel\u00e9fono</b>. El cambio de fuente es expl\u00edcito: la app "
         "nunca salta de una a otra por su cuenta.",
     ))
-    story.append(P("1.2 Novedades de la versión 1.9", "H2"))
+    story.append(P("1.2 Novedades de la versión 1.10", "H2"))
     story.extend(bullets([
+        "<b>Reconexión automática al volver al WT901:</b> al pasar de los sensores del teléfono al "
+        "sensor BLE, la app intenta reconectar con el último sensor hasta dos veces; se puede cancelar "
+        "durante el proceso y, si no responde, avisa y deja disponible «Conectar sensor».",
+        "<b>Estado del sensor en Configuración:</b> la tarjeta SENSOR muestra la conexión real aunque la "
+        "pantalla se abra después de conectar el WT901.",
         "<b>Grabación</b>: las muestras IMU se formatean y escriben en un hilo dedicado, sin Broadcast de "
         "alta frecuencia (menos consumo y más fluidez).",
         "<b>Importar ruta</b>: pide confirmación, valida que el CSV sea de RiderSense y limita el tamaño a "
@@ -351,7 +356,7 @@ def build_story():
     story.append(P("2.2 Descargar la aplicaci\u00f3n", "H2"))
     story.append(P(
         "El APK oficial se publica en GitHub: <b>github.com/LCJ355/RiderSense-Luky/releases</b>. "
-        "Descarga el archivo <b>RiderSense-Luky-V-1.9.apk</b> de la \u00faltima release. "
+        "Descarga el archivo <b>RiderSense-Luky-V-1.10.apk</b> de la \u00faltima release. "
         "Tambi\u00e9n puedes actualizar desde la propia app en <b>INFORMACI\u00d3N > Buscar actualizaci\u00f3n</b>, "
         "que compara la versi\u00f3n instalada con la publicada y ofrece el enlace de descarga del APK.",
     ))
@@ -460,7 +465,10 @@ def build_story():
     ]))
     story.append(P(
         "La app recuerda el \u00faltimo sensor y puede reconectar al abrirla seg\u00fan los interruptores de "
-        "reconexi\u00f3n y de filtro de sensores WitMotion disponibles en la secci\u00f3n SENSOR.",
+        "reconexi\u00f3n y de filtro de sensores WitMotion disponibles en la secci\u00f3n SENSOR. Al cambiar "
+        "de los sensores del tel\u00e9fono al WT901, reintenta autom\u00e1ticamente con el \u00faltimo sensor "
+        "hasta dos veces (se puede cancelar); si no responde, avisa con un mensaje y deja el bot\u00f3n "
+        "Conectar sensor disponible.",
     ))
     story.append(P("4.2 Usar los sensores del teléfono", "H2"))
     story.append(P(
@@ -858,7 +866,7 @@ def build_story():
     ))
     story.append(Spacer(1, 0.4 * cm))
     story.append(P(
-        "RiderSense-Luky V-1.9 · Manual generado para acompañar a la release V-1.9. "
+        "RiderSense-Luky V-1.10 · Manual generado para acompañar a la release V-1.10. "
         "Conduce con precauci\u00f3n y no manipules el m\u00f3vil mientras est\u00e1s en marcha.",
         "Caption",
     ))
